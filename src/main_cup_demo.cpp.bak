@@ -1,0 +1,132 @@
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <ESP32Servo.h>
+
+LiquidCrystal lcd(19, 23, 18, 32, 33, 25); // RS, E, D4, D5, D6, D7
+Servo servo1;
+
+// Pins
+const int SERVO_PIN = 13;
+const int R = 14, G = 26, B = 27, BUZ = 4;
+const int TRIG = 22;   // ultrasonic trigger
+const int ECHO = 34;   // ultrasonic echo
+
+// PWM channels (kept away from the ones ESP32Servo uses)
+const int CH_R = 10, CH_G = 11, CH_B = 12, CH_BUZ = 14;
+
+// Servo positions - tune if needed
+const int POS_A = 0;
+const int POS_B = 180;
+const int SWINGS = 2;          // how many 0->180->0 moves per cup
+
+// Cup detection - tune after testing
+const float CUP_MAX_CM = 8.0;  // closer than this = cup present
+const int CONFIRM_READS = 3;   // cup must be seen this many reads in a row
+
+int cupCount = 0;              // consecutive "cup seen" reads
+bool dispensedForThisCup = false;
+int totalDispenses = 0;
+
+void setColor(int r, int g, int b) {   // 0-255
+  ledcWrite(CH_R, r);
+  ledcWrite(CH_G, g);
+  ledcWrite(CH_B, b);
+}
+
+void beep(int ms) {
+  ledcWriteTone(CH_BUZ, 2000);
+  delay(ms);
+  ledcWriteTone(CH_BUZ, 0);
+}
+
+float readDistanceCm() {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+
+  long us = pulseIn(ECHO, HIGH, 30000);  // max 30 ms
+  if (us == 0) return -1;                // no echo
+  return us * 0.0343 / 2.0;
+}
+
+void showStatus(const char *line1, const char *line2) {
+  lcd.clear();
+  lcd.setCursor(0, 0); lcd.print(line1);
+  lcd.setCursor(0, 1); lcd.print(line2);
+}
+
+void dispenseRoutine() {
+  Serial.println("Cup detected -> dispensing");
+  showStatus("Cup detected!", "Dispensing...");
+
+  setColor(0, 0, 255);   // blue = working
+  beep(150);
+  delay(300);
+
+  for (int i = 0; i < SWINGS; i++) {
+    servo1.write(POS_B);
+    delay(700);          // give the servo time to get there
+    servo1.write(POS_A);
+    delay(700);
+  }
+
+  totalDispenses++;
+  setColor(0, 255, 0);   // green = done
+  beep(100); delay(100); beep(100);   // double beep = done
+
+  char buf[17];
+  snprintf(buf, sizeof(buf), "Done #%d", totalDispenses);
+  showStatus(buf, "Remove cup");
+  Serial.println("Done. Remove cup to reset.");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+
+  lcd.begin(16, 2);
+  showStatus("Pill dispenser", "Starting...");
+
+  ledcSetup(CH_R, 5000, 8);   ledcAttachPin(R, CH_R);
+  ledcSetup(CH_G, 5000, 8);   ledcAttachPin(G, CH_G);
+  ledcSetup(CH_B, 5000, 8);   ledcAttachPin(B, CH_B);
+  ledcSetup(CH_BUZ, 2000, 8); ledcAttachPin(BUZ, CH_BUZ);
+
+  servo1.attach(SERVO_PIN, 500, 2400);
+  servo1.write(POS_A);
+  delay(1000);
+
+  setColor(255, 0, 0);
+  showStatus("Waiting for cup", "");
+}
+
+void loop() {
+  float cm = readDistanceCm();
+  bool cupNow = (cm > 0 && cm < CUP_MAX_CM);
+
+  Serial.print("Distance: ");
+  if (cm < 0) Serial.println("no echo");
+  else { Serial.print(cm, 1); Serial.println(" cm"); }
+
+  if (cupNow) {
+    cupCount++;
+    if (cupCount >= CONFIRM_READS && !dispensedForThisCup) {
+      dispenseRoutine();
+      dispensedForThisCup = true;   // only once per cup
+    }
+  } else {
+    cupCount = 0;
+    if (dispensedForThisCup) {      // cup was removed -> ready again
+      dispensedForThisCup = false;
+      setColor(255, 0, 0);
+      showStatus("Waiting for cup", "");
+      Serial.println("Cup removed, ready.");
+    }
+  }
+
+  delay(200);
+}

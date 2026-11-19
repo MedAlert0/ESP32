@@ -1,0 +1,415 @@
+// MedAlert pill box - ESP32 firmware
+//
+// At dose time the server publishes pills/intake. The box opens the lid of each
+// compartment in turn, shows how many pills to take, and waits for the Taken button.
+// It reports "dispensed" when the first lid opens and "taken" after the last press.
+//
+// MQTT (contract: mqtt-spec.md from Martin; read "Raspberry Pi" as this ESP32)
+//   sub pills/intake         {"eventid":101,"timestamp":"...Z","safeTimeframeMinutes":30,
+//                             "actions":[{"compartment":3,"quantity":2}]}   compartment 1-6 = A-F
+//   pub pills/status         {"eventid":101,"status":"dispensed"|"taken","timestamp":"...Z"}
+//   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
+//
+// Serial test protocol (USB, 115200 baud, one command per line):
+//   PC -> ESP32:  PING                                         -> PONG
+//   PC -> ESP32:  DISPENSE <eventid> <compartment> <quantity>  -> OK <eventid> when the lid opens
+//                                                              or ERR <eventid> <reason>
+//   On boot the ESP32 prints READY. Lines starting with "# " are log lines; skip them.
+//   ERR reasons: bad_command, unknown_command, too_long, bad_compartment,
+//                bad_quantity, not_wired, busy
+//
+// Wi-Fi and broker login live in include/secrets.h (git-ignored, copy secrets.example.h).
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <time.h>
+#include <LiquidCrystal.h>
+#include <ESP32Servo.h>
+#include <ArduinoJson.h>
+#include "mqtt_client.h"
+#include "secrets.h"
+#include "ca_cert.h"
+
+// ---------------- Logging ----------------
+#define LOG(...) do { Serial.print("# "); Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
+
+// ---------------- Pins ----------------
+LiquidCrystal lcd(19, 23, 18, 32, 33, 25); // RS, E, D4, D5, D6, D7
+
+const int R = 14, G = 26, B = 27, BUZ = 4;
+const int TAKEN_BUTTON = 34;  // input only, needs an external pull-up; pressed = LOW
+
+// Compartments A-F are numbered 1-6. -1 = servo not wired yet.
+const int NUM_COMPARTMENTS = 6;
+// 2 is a strapping pin, but a servo input doesn't pull it high, so boot is fine.
+// It also drives the on-board LED, which will glow faintly; 5 and 15 were avoided
+// because they pulse at boot and would twitch the servo.
+// Wired pins: A = 13, B = 16, C = 17, D = 21, E = 22, F = 2. All six connected.
+const int SERVO_PINS[NUM_COMPARTMENTS] = {13, 16, 17, 21, 22, 2};
+
+// PWM channels (kept away from the ones ESP32Servo uses)
+const int CH_R = 10, CH_G = 11, CH_B = 12, CH_BUZ = 14;
+
+// ---------------- Tuning ----------------
+// Angles from Svilen's model; tune on the real box, stay short of any hard stop.
+const int LID_REST = 5;
+const int LID_OPEN = 58;
+const int SWEEP_MS = 500;        // slow sweep, so the lid isn't slammed
+const int SETTLE_MS = 200;       // push a little longer, then release even if it stalled
+const int MAX_QUANTITY = 10;     // also in kiosk.py, kiosk/index.html, fake_esp32.py
+
+// ---------------- Doses ----------------
+struct Action { int compartment, quantity; };
+struct Dose {
+  long eventid;
+  bool fromMqtt;            // only MQTT doses report on pills/status
+  time_t deadline;          // 0 = no late check
+  int count;
+  Action actions[NUM_COMPARTMENTS];
+};
+
+QueueHandle_t doseQueue;    // MQTT task and serial -> loop()
+Dose cur;
+int curStep = -1;           // index into cur.actions of the open lid, -1 = idle
+
+// shortcut: RAM only, forgotten on restart; sprint 2 moves it to flash (Preferences).
+long seenIds[16];
+int seenCount = 0;
+
+Servo servos[NUM_COMPARTMENTS];
+int lidPos[NUM_COMPARTMENTS];
+
+esp_mqtt_client_handle_t mqtt = nullptr;
+
+const size_t MAX_LINE_LEN = 64;
+char lineBuf[MAX_LINE_LEN + 1];
+size_t lineLen = 0;
+bool lineOverflow = false;
+
+// ---------------- Hardware helpers ----------------
+void setColor(int r, int g, int b) {   // 0-255
+  ledcWrite(CH_R, r);
+  ledcWrite(CH_G, g);
+  ledcWrite(CH_B, b);
+}
+
+void beep(int ms) {
+  ledcWriteTone(CH_BUZ, 2000);
+  delay(ms);
+  ledcWriteTone(CH_BUZ, 0);
+}
+
+void showStatus(const char *line1, const char *line2) {
+  lcd.clear();
+  lcd.setCursor(0, 0); lcd.print(line1);
+  lcd.setCursor(0, 1); lcd.print(line2);
+}
+
+// Sweep one lid slowly to `to`, then stop the pulses so the servo goes limp
+// (no holding current, and a hand on the lid can't fight it).
+void moveLid(int idx, int to) {
+  int from = lidPos[idx];
+  int steps = abs(to - from);
+  for (int i = 1; i <= steps; i++) {
+    servos[idx].write(from + (to > from ? i : -i));
+    delay(SWEEP_MS / steps);
+  }
+  servos[idx].write(to);
+  delay(SETTLE_MS);
+  servos[idx].release();
+  lidPos[idx] = to;
+}
+
+// Debounced press of the Taken button (true once per press).
+bool takenPressed() {
+  static int last = HIGH;
+  static uint32_t lastChange = 0;
+  int now = digitalRead(TAKEN_BUTTON);
+  if (now != last && millis() - lastChange > 50) {
+    lastChange = millis();
+    last = now;
+    return now == LOW;
+  }
+  return false;
+}
+
+// ---------------- Time ----------------
+bool timeValid() { return time(nullptr) > 1700000000; }  // NTP has synced
+
+void isoNow(char *out, size_t len) {
+  time_t now = time(nullptr);
+  struct tm t;
+  gmtime_r(&now, &t);
+  strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &t);
+}
+
+// "2026-11-10T08:00:00Z" -> epoch seconds (TZ is UTC, set by configTime). 0 if unparseable.
+time_t parseIso(const char *s) {
+  struct tm t = {};
+  if (s == nullptr || sscanf(s, "%d-%d-%dT%d:%d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday,
+                             &t.tm_hour, &t.tm_min, &t.tm_sec) != 6) return 0;
+  t.tm_year -= 1900;
+  t.tm_mon -= 1;
+  return mktime(&t);
+}
+
+// ---------------- MQTT ----------------
+void publishStatus(long eventid, const char *status) {
+  if (mqtt == nullptr) { LOG("no mqtt, %s for %ld not sent", status, eventid); return; }
+  char ts[25], msg[96];
+  isoNow(ts, sizeof(ts));
+  snprintf(msg, sizeof(msg), "{\"eventid\":%ld,\"status\":\"%s\",\"timestamp\":\"%s\"}",
+           eventid, status, ts);
+  // shortcut: esp-mqtt drops a stored QoS 1 message after ~30 s offline; sprint 2 failure handling.
+  esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
+  LOG("pub pills/status %s", msg);
+}
+
+// Runs in the MQTT task: validate and queue only, loop() moves the servos.
+void handleDispenseJson(const char *data, int len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, data, len)) { LOG("dispense: bad json"); return; }
+
+  Dose d = {};
+  d.fromMqtt = true;
+  if (!doc["eventid"].is<long>()) { LOG("dispense: no numeric eventid"); return; }
+  d.eventid = doc["eventid"];
+
+  JsonArray actions = doc["actions"];
+  if (actions.isNull() || actions.size() < 1 || actions.size() > NUM_COMPARTMENTS) {
+    LOG("dispense %ld: bad actions", d.eventid); return;
+  }
+  for (JsonObject a : actions) {
+    int comp = a["compartment"] | 0;
+    int qty = a["quantity"] | 0;
+    if (comp < 1 || comp > NUM_COMPARTMENTS || SERVO_PINS[comp - 1] < 0) {
+      LOG("dispense %ld: bad compartment %d", d.eventid, comp); return;
+    }
+    if (qty < 1 || qty > MAX_QUANTITY) {
+      LOG("dispense %ld: bad quantity %d", d.eventid, qty); return;
+    }
+    d.actions[d.count++] = {comp, qty};
+  }
+
+  time_t ts = parseIso(doc["timestamp"].as<const char *>());
+  int window = doc["safeTimeframeMinutes"] | 0;
+  if (ts > 0 && window > 0) d.deadline = ts + window * 60;
+
+  if (xQueueSend(doseQueue, &d, 0) != pdTRUE) LOG("dispense %ld: queue full", d.eventid);
+}
+
+void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
+  esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
+  switch ((esp_mqtt_event_id_t)id) {
+    case MQTT_EVENT_CONNECTED:
+      LOG("mqtt connected (session present: %d)", e->session_present);
+      esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"online\":true}", 0, 1, 0);
+      esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
+      break;
+    case MQTT_EVENT_DISCONNECTED:
+      LOG("mqtt disconnected");
+      break;
+    case MQTT_EVENT_DATA:
+      if (e->topic_len == 12 && strncmp(e->topic, "pills/intake", 12) == 0) {
+        if (e->data_len != e->total_data_len) LOG("dispense: message too big, dropped");
+        else handleDispenseJson(e->data, e->data_len);
+      }
+      break;
+    case MQTT_EVENT_ERROR:
+      LOG("mqtt error");
+      break;
+    default:
+      break;
+  }
+}
+
+void startMqtt() {
+  esp_mqtt_client_config_t cfg = {};
+  cfg.uri = MQTT_URI;
+  cfg.client_id = MQTT_CLIENT_ID;
+  cfg.username = MQTT_USER;
+  cfg.password = MQTT_PASSWORD;
+  cfg.cert_pem = CA_CERT;
+  cfg.disable_clean_session = 1;          // broker keeps commands sent while we're offline
+  cfg.keepalive = 30;
+  cfg.lwt_topic = "pills/system/status";
+  cfg.lwt_msg = "{\"online\":false}";
+  cfg.lwt_qos = 1;
+  mqtt = esp_mqtt_client_init(&cfg);
+  esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
+  esp_mqtt_client_start(mqtt);            // reconnects by itself from here on
+}
+
+// ---------------- Dose flow (loop task) ----------------
+bool alreadySeen(long id) {
+  for (int i = 0; i < seenCount && i < 16; i++) if (seenIds[i] == id) return true;
+  seenIds[seenCount++ % 16] = id;
+  return false;
+}
+
+void showIdle() {
+  setColor(0, 0, 0);
+  showStatus("MedAlert", "Ready");
+}
+
+void openCurrentLid() {
+  Action a = cur.actions[curStep];
+  char l1[17], l2[17];
+  snprintf(l1, sizeof(l1), "Box %c: %d pill%s", 'A' + a.compartment - 1, a.quantity,
+           a.quantity == 1 ? "" : "s");
+  snprintf(l2, sizeof(l2), "Then press Taken");
+  showStatus(l1, l2);
+  setColor(0, 0, 255);   // blue = waiting for the patient
+  beep(150);
+  moveLid(a.compartment - 1, LID_OPEN);
+}
+
+void startDose(const Dose &d) {
+  if (d.fromMqtt && alreadySeen(d.eventid)) { LOG("dispense %ld: duplicate, ignored", d.eventid); return; }
+  // What to report for a late dose is still open with Martin; for now: don't open, just log.
+  if (d.deadline > 0 && timeValid() && time(nullptr) > d.deadline) {
+    LOG("dispense %ld: too late, not opened", d.eventid); return;
+  }
+  cur = d;
+  curStep = 0;
+  openCurrentLid();
+  if (cur.fromMqtt) publishStatus(cur.eventid, "dispensed");
+  else { Serial.print("OK "); Serial.println(cur.eventid); }
+}
+
+void onTaken() {
+  moveLid(cur.actions[curStep].compartment - 1, LID_REST);
+  if (++curStep < cur.count) { openCurrentLid(); return; }
+
+  if (cur.fromMqtt) publishStatus(cur.eventid, "taken");
+  LOG("dose %ld taken", cur.eventid);
+  curStep = -1;
+  setColor(0, 255, 0);   // green = done
+  showStatus("Thank you!", "Dose taken");
+  beep(100); delay(100); beep(100);
+  delay(1500);
+  showIdle();
+}
+
+// ---------------- Serial commands ----------------
+void replyErr(const char *id, const char *reason) {
+  Serial.print("ERR ");
+  Serial.print(id);
+  Serial.print(' ');
+  Serial.println(reason);
+}
+
+// Strict int parse: whole token must be a number.
+bool parseInt(const char *s, long &out) {
+  if (s == nullptr || *s == '\0') return false;
+  char *end;
+  out = strtol(s, &end, 10);
+  return *end == '\0';
+}
+
+void handleDispense(char *rest) {
+  char *id = strtok(rest, " ");
+  char *compStr = strtok(nullptr, " ");
+  char *qtyStr = strtok(nullptr, " ");
+  char *extra = strtok(nullptr, " ");
+
+  if (id == nullptr) { replyErr("-", "bad_command"); return; }
+  long eventid, comp, qty;
+  if (!parseInt(id, eventid) || compStr == nullptr || qtyStr == nullptr || extra != nullptr) {
+    replyErr(id, "bad_command");
+    return;
+  }
+  if (!parseInt(compStr, comp) || comp < 1 || comp > NUM_COMPARTMENTS) {
+    replyErr(id, "bad_compartment");
+    return;
+  }
+  if (!parseInt(qtyStr, qty) || qty < 1 || qty > MAX_QUANTITY) {
+    replyErr(id, "bad_quantity");
+    return;
+  }
+  if (SERVO_PINS[comp - 1] < 0) { replyErr(id, "not_wired"); return; }
+
+  Dose d = {};
+  d.eventid = eventid;
+  d.count = 1;
+  d.actions[0] = {(int)comp, (int)qty};
+  if (xQueueSend(doseQueue, &d, 0) != pdTRUE) replyErr(id, "busy");
+}
+
+void handleLine(char *line) {
+  char *cmd = strtok(line, " ");
+  if (cmd == nullptr) return;                 // blank line
+  char *rest = strtok(nullptr, "");           // everything after the command
+
+  if (strcasecmp(cmd, "PING") == 0) {
+    Serial.println("PONG");
+  } else if (strcasecmp(cmd, "DISPENSE") == 0) {
+    handleDispense(rest);
+  } else {
+    replyErr("-", "unknown_command");
+  }
+}
+
+void pollSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\r' || ch == '\n') {
+      lineBuf[lineLen] = '\0';
+      if (lineOverflow) replyErr("-", "too_long");
+      else if (lineLen > 0) handleLine(lineBuf);
+      lineLen = 0;
+      lineOverflow = false;
+    } else if (lineLen < MAX_LINE_LEN) {
+      lineBuf[lineLen++] = ch;
+    } else {
+      lineOverflow = true;
+    }
+  }
+}
+
+// ---------------- Setup / loop ----------------
+void setup() {
+  Serial.begin(115200);
+  doseQueue = xQueueCreate(4, sizeof(Dose));
+
+  lcd.begin(16, 2);
+  showStatus("MedAlert", "Starting...");
+
+  ledcSetup(CH_R, 5000, 8);   ledcAttachPin(R, CH_R);
+  ledcSetup(CH_G, 5000, 8);   ledcAttachPin(G, CH_G);
+  ledcSetup(CH_B, 5000, 8);   ledcAttachPin(B, CH_B);
+  ledcSetup(CH_BUZ, 2000, 8); ledcAttachPin(BUZ, CH_BUZ);
+  pinMode(TAKEN_BUTTON, INPUT);
+
+  // Send the rest position first, one servo at a time (current spike).
+  // Position is unknown at boot, so no slow sweep here.
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+    lidPos[i] = LID_REST;
+    if (SERVO_PINS[i] < 0) continue;
+    servos[i].attach(SERVO_PINS[i], 500, 2400);
+    servos[i].write(LID_REST);
+    delay(SWEEP_MS);
+    servos[i].release();
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);       // reconnects by itself
+  configTime(0, 0, "pool.ntp.org");           // UTC; syncs once Wi-Fi is up
+
+  showIdle();
+  Serial.println("READY");
+}
+
+void loop() {
+  pollSerial();
+
+  if (mqtt == nullptr && WiFi.status() == WL_CONNECTED) {
+    LOG("wifi up, ip %s", WiFi.localIP().toString().c_str());
+    startMqtt();
+  }
+
+  Dose d;
+  if (curStep < 0 && xQueueReceive(doseQueue, &d, 0) == pdTRUE) startDose(d);
+  bool pressed = takenPressed();      // read every loop so a button held while idle does not count
+  if (curStep >= 0 && pressed) onTaken();
+}
