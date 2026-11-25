@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedAlert demo – presenter</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+  body { margin: 0; font-family: system-ui, "Segoe UI", Roboto, sans-serif; background: #f6f2f3; color: #22181b; }
+  .wrap { display: grid; grid-template-columns: minmax(320px, 1fr) 380px; gap: 24px; padding: 24px; max-width: 1200px; margin: 0 auto; }
+  .card { background: #fff; border-radius: 16px; padding: 24px; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+  .qr { text-align: center; }
+  .qr h1 { margin: 0 0 4px; color: #3b0016; font-size: 30px; }
+  .qr p { margin: 0 0 18px; color: #7a6a6f; }
+  #qr { display: inline-block; padding: 14px; background: #fff; }
+  #qr img, #qr canvas { width: min(60vh, 440px) !important; height: auto !important; }
+  #url { font-size: 13px; color: #7a6a6f; margin-top: 10px; word-break: break-all; }
+  #paused { display: none; font-size: 22px; font-weight: 700; color: #b3261e; margin-top: 12px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  button { padding: 10px 14px; border-radius: 10px; border: 1px solid #6b1030; background: #fff; color: #6b1030;
+           font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.main { background: #1f8a4c; border-color: #1f8a4c; color: #fff; }
+  .settings label { font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .settings input { width: 64px; padding: 8px; border-radius: 8px; border: 1px solid #c9b8be; font-size: 14px; }
+  .motion { display: grid; grid-template-columns: 1fr 64px; gap: 4px 10px; align-items: center; font-size: 14px; margin-bottom: 14px; }
+  .motion input[type=range] { width: 100%; accent-color: #6b1030; grid-column: 1 / -1; }
+  .motion output { text-align: right; font-variant-numeric: tabular-nums; }
+  .motion h3 { grid-column: 1 / -1; margin: 6px 0 0; font-size: 14px; color: #7a6a6f; }
+  .facts { font-size: 14px; line-height: 1.7; margin-bottom: 12px; }
+  pre { background: #22181b; color: #e8dfe2; border-radius: 10px; padding: 12px; height: 340px; overflow: auto;
+        font-size: 12px; margin: 0; white-space: pre-wrap; }
+  @media (max-width: 800px) { .wrap { grid-template-columns: 1fr; padding: 16px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card qr">
+    <h1>Try MedAlert from your phone</h1>
+    <p>Scan, pick a box, and watch the lid open</p>
+    <div id="qr"></div>
+    <div id="paused">Demo paused</div>
+    <div id="url">Waiting for the public link…</div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <button class="main" id="taken">Taken</button>
+      <button id="toggle">Pause demo</button>
+      <button id="reset">Mark box free</button>
+      <button id="kick">Log out all phones</button>
+      <button id="qrmode">QR: demo page</button>
+    </div>
+    <div class="row settings">
+      <label>Phone session (min) <input id="smin" type="number" min="0.5" max="30" step="0.5"></label>
+      <button id="save">Save</button>
+    </div>
+    <div class="motion" id="motion"></div>
+    <div class="facts" id="facts"></div>
+    <pre id="log"></pre>
+  </div>
+</div>
+<script>
+  const qrBox = document.getElementById('qr');
+  const qr = new QRCode(qrBox, { width: 440, height: 440, correctLevel: QRCode.CorrectLevel.M });
+  let shownUrl = null;
+  const post = path => fetch(path, { method: 'POST' }).then(tick);
+  document.getElementById('taken').onclick = () => post('/api/taken');
+  document.getElementById('toggle').onclick = () => post('/api/toggle');
+  document.getElementById('reset').onclick = () => post('/api/reset');
+  document.getElementById('kick').onclick = () => post('/api/kick');
+  document.getElementById('qrmode').onclick = () => post('/api/qr');
+  const smin = document.getElementById('smin');
+  // [key, label, min, max, step, unit]; a one-item row is a heading. The server and the box check the limits again.
+  const SLIDERS = [['Angles'], ['open', 'Open', 1, 90, 1, '°'], ['rest', 'Rest', 1, 89, 1, '°'], ['close', 'Close pull', 0, 88, 1, '°'],
+                   ['Speed'], ['sweep_ms', 'Open + close sweep', 50, 3000, 10, ' ms'],
+                   ['return_ms', 'Return after open', 50, 3000, 10, ' ms'], ['settle_ms', 'Hold before going limp', 0, 1000, 10, ' ms']];
+  const motionBox = document.getElementById('motion'), sliders = {};
+  for (const [key, label, min, max, step, unit] of SLIDERS) {
+    if (!label) { motionBox.insertAdjacentHTML('beforeend', `<h3>${key}</h3>`); continue; }
+    motionBox.insertAdjacentHTML('beforeend', `<label for="m_${key}">${label}</label><output id="o_${key}"></output>
+      <input id="m_${key}" type="range" min="${min}" max="${max}" step="${step}">`);
+    const input = document.getElementById('m_' + key), out = document.getElementById('o_' + key);
+    input.oninput = () => out.textContent = input.value + unit;
+    sliders[key] = input;
+  }
+  document.getElementById('save').onclick = async () => {
+    const motion = Object.fromEntries(Object.entries(sliders).map(([k, i]) => [k, +i.value]));
+    const r = await fetch('/api/settings', { method: 'POST', body: JSON.stringify({ session_min: +smin.value, motion }) });
+    if (!r.ok) alert((await r.json()).error);
+    tick();
+  };
+  let filled = false;
+
+  async function tick() {
+    const s = await (await fetch('/api/state')).json();
+    if (!filled) {  // don't overwrite while dragging
+      smin.value = s.session_min;
+      for (const k in sliders) { sliders[k].value = s.motion[k]; sliders[k].oninput(); }
+      filled = true;
+    }
+    if (s.url && s.url !== shownUrl) { qr.makeCode(s.url); shownUrl = s.url; }
+    qrBox.style.visibility = s.url && s.enabled ? 'visible' : 'hidden';
+    document.getElementById('paused').style.display = s.enabled ? 'none' : 'block';
+    const expo = s.qr === 'expo';
+    document.getElementById('qrmode').textContent = expo ? 'QR: Expo app' : 'QR: demo page';
+    document.querySelector('.qr p').textContent = expo ? 'Open in Expo Go to try the MedAlert app' : 'Scan, pick a box, and watch the lid open';
+    document.getElementById('url').textContent = expo ? `${s.url} · run "npx expo start" in MobileApp, same Wi-Fi`
+                                               : s.public_url ? `${s.public_url} · new code in ${s.next_code_in}s`
+                                                              : 'Waiting for the public link…';
+    document.getElementById('toggle').textContent = s.enabled ? 'Pause demo' : 'Resume demo';
+    const d = s.dose;
+    const dose = !d ? 'none yet' : `${d.actions.map(a => 'ABCDEF'[a.compartment - 1] + '×' + a.quantity).join(', ')} → ${d.status}`;
+    document.getElementById('facts').innerHTML = `Phones connected: <b>${s.sessions}</b><br>Current dose: <b>${dose}</b>`;
+    const log = document.getElementById('log');
+    log.textContent = s.log.join('\n');
+    log.scrollTop = log.scrollHeight;
+  }
+  tick();
+  setInterval(tick, 1000);
+</script>
+</body>
+</html>

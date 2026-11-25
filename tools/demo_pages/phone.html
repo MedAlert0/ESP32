@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedAlert</title>
+<style>
+  :root { --brand: #6b1030; --brand-dark: #3b0016; --bg: #f6f2f3; --card: #fff; --text: #22181b;
+          --muted: #7a6a6f; --ok: #1f8a4c; --line: #e6dcdf; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { background: var(--brand-dark); color: #fff; padding: 18px 16px 22px; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: .3px; }
+  header p { margin: 4px 0 0; opacity: .8; font-size: 14px; }
+  main { padding: 16px; max-width: 480px; margin: 0 auto; }
+  .status { background: var(--card); border-radius: 14px; padding: 16px; margin: -28px 0 16px;
+            box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+  .status b { display: block; font-size: 17px; margin-bottom: 4px; }
+  .status span { color: var(--muted); font-size: 14px; }
+  .status.ok b { color: var(--ok); }
+  h2 { font-size: 15px; color: var(--muted); font-weight: 600; margin: 20px 0 10px; }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .box { background: var(--card); border: 2px solid var(--line); border-radius: 14px; padding: 12px 6px;
+         text-align: center; user-select: none; cursor: pointer; }
+  .box .letter { font-size: 26px; font-weight: 700; color: var(--brand); }
+  .box .qty { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 6px;
+              visibility: hidden; }
+  .box.on { border-color: var(--brand); background: #fbeef2; }
+  .box.on .qty { visibility: visible; }
+  .qty button { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--brand);
+                background: #fff; color: var(--brand); font-size: 16px; line-height: 1; padding: 0; }
+  .qty span { font-size: 13px; white-space: nowrap; }
+  .go { width: 100%; margin-top: 18px; padding: 16px; border: 0; border-radius: 14px; font-size: 17px;
+        font-weight: 600; background: var(--brand); color: #fff; }
+  .go:disabled { background: #c9b8be; }
+  .err { color: #b3261e; font-size: 14px; min-height: 20px; margin-top: 10px; text-align: center; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px 16px 28px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MedAlert</h1>
+  <p>Demo · pick a box and open it from your phone</p>
+</header>
+<main>
+  <div class="status" id="status"><b>Connecting…</b><span>&nbsp;</span></div>
+  <h2>Which boxes, and how many pills?</h2>
+  <div class="grid" id="grid"></div>
+  <button class="go" id="go" disabled>Open the box</button>
+  <div class="err" id="err"></div>
+</main>
+<footer>The real app plans doses ahead. In this demo the box opens straight away.</footer>
+<script>
+  const picked = {};               // compartment -> pills
+  const grid = document.getElementById('grid');
+  "ABCDEF".split('').forEach((letter, i) => {
+    const c = i + 1;
+    const el = document.createElement('div');
+    el.className = 'box';
+    el.innerHTML = `<div class="letter">${letter}</div>
+      <div class="qty"><button aria-label="fewer">−</button><span>1</span><button aria-label="more">+</button></div>`;
+    const [minus, label, plus] = el.querySelectorAll('.qty > *');
+    const show = () => { label.textContent = picked[c]; };
+    const set = n => { if (n > 0) picked[c] = n; else delete picked[c];  // 0 = box not in the dose
+                       el.classList.toggle('on', n > 0); if (n > 0) show(); refresh(); };
+    el.onclick = () => set(picked[c] ? 0 : 1);
+    minus.onclick = e => { e.stopPropagation(); set(picked[c] - 1); };
+    plus.onclick = e => { e.stopPropagation(); picked[c] = Math.min(10, picked[c] + 1); show(); };
+    grid.appendChild(el);
+  });
+
+  let last = null;
+  const go = document.getElementById('go'), err = document.getElementById('err'), box = document.getElementById('status');
+  function refresh() { go.disabled = !last || !last.enabled || last.busy || !Object.keys(picked).length; }
+
+  function letters(actions) { return actions.map(a => 'ABCDEF'[a.compartment - 1]).join(', '); }
+  function render(s) {
+    last = s;
+    let title = 'Box ready', sub = 'Pick one or more boxes below', ok = false;
+    if (!s.enabled) { title = 'Demo paused'; sub = 'The presenter paused the demo'; }
+    else if (s.dose && s.dose.status === 'sent') { title = 'Box ' + letters(s.dose.actions);
+      sub = 'Take the pills, then press Taken. Lids open one at a time.'; }
+    else if (s.dose && s.dose.status === 'taken') { title = 'Dose taken ✓'; sub = 'A caregiver would get this as a notification'; ok = true; }
+    else if (s.dose && (s.dose.status === 'partial' || s.dose.status === 'failed')) { title = 'Dose missed';
+      sub = 'A caregiver would be told which boxes were not taken'; }
+    box.className = 'status' + (ok ? ' ok' : '');
+    box.innerHTML = `<b>${title}</b><span>${sub}</span>`;
+    refresh();
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch('/api/status');
+      if (r.status === 401) { location.reload(); return; }
+      render(await r.json());
+    } catch (e) { box.innerHTML = '<b>No connection</b><span>Trying again…</span>'; }
+  }
+
+  go.onclick = async () => {
+    err.textContent = '';
+    go.disabled = true;
+    const actions = Object.entries(picked).map(([c, q]) => ({ compartment: +c, quantity: q }));
+    try {
+      const r = await fetch('/api/dose', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                           body: JSON.stringify({ actions }) });
+      const s = await r.json();
+      if (!r.ok) err.textContent = s.error || 'Something went wrong'; else render(s);
+    } catch (e) { err.textContent = 'No connection'; }
+    refresh();
+  };
+
+  poll();
+  setInterval(poll, 1500);
+</script>
+</body>
+</html>

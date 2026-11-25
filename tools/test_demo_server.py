@@ -1,0 +1,141 @@
+"""Self-check for demo_server's access rules, with a fake broker (nothing reaches the box).
+
+    python tools/test_demo_server.py
+"""
+import json
+import sys
+import threading
+import time
+import types
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+
+
+class FakeClient:
+    def __init__(self):
+        self.sent = []
+
+    def publish(self, topic, payload, qos=0):
+        self.sent.append((topic, payload))
+
+    def subscribe(self, *a):
+        pass
+
+
+sys.modules["broker"] = types.SimpleNamespace(connect=None)  # demo_server only needs the name at import
+import demo_server as ds  # noqa: E402
+
+ds.client = FakeClient()
+phone = ThreadingHTTPServer(("127.0.0.1", 0), ds.Phone)
+presenter = ThreadingHTTPServer(("127.0.0.1", 0), ds.Presenter)
+for s in (phone, presenter):
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+P = f"http://127.0.0.1:{phone.server_port}"
+L = f"http://127.0.0.1:{presenter.server_port}"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirect)
+
+
+def call(url, data=None, cookie=None):
+    req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
+                                 method="POST" if data is not None else "GET")
+    if cookie:
+        req.add_header("Cookie", cookie)
+    try:
+        r = opener.open(req)
+    except urllib.error.HTTPError as e:
+        r = e
+    return r.status, r.headers, r.read()
+
+
+# no code / wrong code / expired code -> scan page, no cookie
+st, h, body = call(P + "/")
+assert st == 200 and b"Scan the QR code" in body
+st, h, _ = call(P + "/?c=000000000000")
+assert st == 200 and "Set-Cookie" not in h
+old = ds.code(int(time.time() // ds.WINDOW_S) - 2)
+st, h, _ = call(P + f"/?c={old}")
+assert "Set-Cookie" not in h, "a code from two windows ago must not work"
+assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]})[0] == 401
+assert call(P + "/api/status")[0] == 401
+
+# fresh code -> session cookie -> app page
+st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
+assert st == 303 and "HttpOnly" in h["Set-Cookie"]
+cookie = h["Set-Cookie"].split(";")[0]
+assert b"Open the box" in call(P + "/", cookie=cookie)[2]
+
+# bad doses are refused and never published
+for bad in ({"actions": []}, {"actions": [{"compartment": 7, "quantity": 1}]},
+            {"actions": [{"compartment": 1, "quantity": 11}]},
+            {"actions": [{"compartment": 2, "quantity": 1}, {"compartment": 2, "quantity": 1}]},
+            {"nope": 1}, {"actions": [{"compartment": "x", "quantity": 1}]}):
+    assert call(P + "/api/dose", bad, cookie)[0] == 400, bad
+assert ds.client.sent == []
+
+# good dose -> published once; a second one while busy is refused
+st, _, body = call(P + "/api/dose", {"actions": [{"compartment": 3, "quantity": 2}, {"compartment": 1, "quantity": 1}]}, cookie)
+assert st == 200 and len(ds.client.sent) == 1
+topic, payload = ds.client.sent[0]
+msg = json.loads(payload)
+assert topic == "pills/intake" and [a["compartment"] for a in msg["actions"]] == [1, 3]
+assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 409
+
+
+def status(s):
+    ds.on_message(None, None, SimpleNamespace(payload=json.dumps({"eventid": msg["eventid"], "status": s}).encode()))
+
+
+status("taken"); status("failed"); status("taken")  # a repeat and a stray copy: the first summary wins
+assert json.loads(call(P + "/api/status", cookie=cookie)[2])["dose"]["status"] == "taken"
+assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 200  # free again
+
+# presenter controls: pause blocks doses, kick logs every phone out
+call(L + "/api/reset", {}); call(L + "/api/toggle", {})
+assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 409
+call(L + "/api/kick", {})
+assert call(P + "/api/status", cookie=cookie)[0] == 401
+call(L + "/api/taken", {})
+st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
+c2 = h["Set-Cookie"].split(";")[0]
+assert f"Max-Age={ds.state['session_s']}" in h["Set-Cookie"]
+ds.sessions[c2.split("=", 1)[1]] = time.time() - 1  # pretend the 2 minutes are over
+assert call(P + "/api/status", cookie=c2)[0] == 401
+assert ds.client.sent[-1][0] == "pills/test/taken"
+
+# settings: bad values refused and not sent; good ones change new sessions and the lid motion
+M = dict(ds.MOTION)
+for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion": M},
+            {"session_min": 2, "motion": {**M, "open": 150}},
+            {"session_min": 2, "motion": {**M, "rest": 70}},          # rest past open: lid would turn the wrong way
+            {"session_min": 2, "motion": {**M, "close": 25}},         # close past rest
+            {"session_min": 2, "motion": {**M, "sweep_ms": 10}},
+            {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
+    assert call(L + "/api/settings", bad)[0] == 400, bad
+assert ds.client.sent[-1][0] == "pills/test/taken"
+assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
+assert ds.client.sent[-1] == ("pills/test/motion", "70 20 5 500 300 200")
+st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
+assert "Max-Age=300" in h["Set-Cookie"]
+
+
+# QR toggle: Expo mode points at Expo Go on this laptop, toggling again goes back to the demo
+assert call(L + "/api/qr", {})[0] == 200
+_, _, b = call(L + "/api/state")
+assert json.loads(b)["url"].startswith("exp://") and json.loads(b)["url"].endswith(":8081"), b
+call(L + "/api/qr", {})
+_, _, b = call(L + "/api/state")
+assert not (json.loads(b)["url"] or "").startswith("exp://"), b
+
+# the phone port must not serve the presenter API (nor the QR toggle)
+assert call(P + "/api/qr", {})[0] == 404
+assert call(P + "/api/state")[0] == 404 and call(P + "/api/toggle", {})[0] == 404
+print("all demo_server checks passed")

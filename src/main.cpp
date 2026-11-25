@@ -16,6 +16,8 @@
 //                                    "late"    = command arrived after the window, no lid opened
 //   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
 //   sub pills/test/taken     any payload = a Taken press (test only, not in the contract)
+//   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "58 20 5 500 200 200"
+//                            (test only, back to the LID_* / *_MS defaults on restart)
 //
 // Serial test protocol (USB, 115200 baud, one command per line):
 //   PC -> ESP32:  PING                                         -> PONG
@@ -59,9 +61,13 @@ const int CH_R = 10, CH_G = 11, CH_B = 12, CH_BUZ = 14;
 
 // ---------------- Tuning ----------------
 // Angles from Svilen's model; tune on the real box, stay short of any hard stop.
-const int LID_REST = 5;
+// The servo only flicks: open -> straight back to rest lets the lid pop open, and on Taken
+// a short turn past rest (LID_CLOSE) pulls the string to close it, then back to rest.
+const int LID_REST = 20;
 const int LID_OPEN = 58;
+const int LID_CLOSE = 5;         // the old rest angle, so it's a position the box already reached
 const int SWEEP_MS = 500;        // slow sweep, so the lid isn't slammed
+const int RETURN_MS = 200;       // quicker sweep back to rest after opening (a straight jump was too violent)
 const int SETTLE_MS = 200;       // push a little longer, then release even if it stalled
 const int MAX_QUANTITY = 10;     // also in kiosk.py, kiosk/index.html, fake_esp32.py
 
@@ -91,6 +97,18 @@ esp_mqtt_client_handle_t mqtt = nullptr;
 // shortcut: pills/test/taken acts as a remote Taken press for testing; remove before the real product,
 // or anyone with the broker login could mark a dose as taken.
 volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
+// The whole lid motion; pills/test/motion can change it (same shortcut as above).
+struct Motion { int open, rest, close, sweepMs, returnMs, settleMs; };
+Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS};
+Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
+volatile bool motionPending = false;
+
+// Same limits as demo_server.py. Order close < rest < open keeps every turn going the right way.
+bool motionOk(const Motion &m) {
+  return 0 <= m.close && m.close < m.rest && m.rest < m.open && m.open <= 90   // past ~90 the lid may hit its stop
+      && 50 <= m.sweepMs && m.sweepMs <= 3000 && 50 <= m.returnMs && m.returnMs <= 3000
+      && 0 <= m.settleMs && m.settleMs <= 1000;
+}
 
 const size_t MAX_LINE_LEN = 64;
 char lineBuf[MAX_LINE_LEN + 1];
@@ -118,18 +136,21 @@ void showStatus(const char *line1, const char *line2) {
 
 // Sweep one lid slowly to `to`, then stop the pulses so the servo goes limp
 // (no holding current, and a hand on the lid can't fight it).
-void moveLid(int idx, int to) {
+// limp=false keeps it powered for a move that follows straight away: going limp in between
+// lets the string drag the horn off, and the next move then snaps it back (the jerk).
+void moveLid(int idx, int to, bool limp, int sweepMs) {
   int from = lidPos[idx];
   int steps = abs(to - from);
   for (int i = 1; i <= steps; i++) {
     servos[idx].write(from + (to > from ? i : -i));
-    delay(SWEEP_MS / steps);
+    delay(sweepMs / steps);
   }
   servos[idx].write(to);
-  delay(SETTLE_MS);
-  servos[idx].release();
+  delay(motion.settleMs);
+  if (limp) servos[idx].release();
   lidPos[idx] = to;
 }
+
 
 // Debounced press of the Taken button (true once per press).
 bool takenPressed() {
@@ -243,6 +264,7 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
       esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"online\":true}", 0, 1, 0);
       esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
       esp_mqtt_client_subscribe(mqtt, "pills/test/taken", 0);  // QoS 0: no stale presses after a reconnect
+      esp_mqtt_client_subscribe(mqtt, "pills/test/motion", 1);
       break;
     case MQTT_EVENT_DISCONNECTED:
       LOG("mqtt disconnected");
@@ -253,6 +275,15 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
         else handleDispenseJson(e->data, e->data_len);
       } else if (e->topic_len == 16 && strncmp(e->topic, "pills/test/taken", 16) == 0) {
         remoteTaken = true;
+      } else if (e->topic_len == 17 && strncmp(e->topic, "pills/test/motion", 17) == 0) {
+        char buf[48] = {};   // payload is not null-terminated
+        memcpy(buf, e->data, e->data_len < 47 ? e->data_len : 47);
+        Motion m;
+        if (!motionPending && sscanf(buf, "%d %d %d %d %d %d", &m.open, &m.rest, &m.close,
+                                     &m.sweepMs, &m.returnMs, &m.settleMs) == 6 && motionOk(m)) {
+          newMotion = m;
+          motionPending = true;
+        } else LOG("motion '%s' refused", buf);
       }
       break;
     case MQTT_EVENT_ERROR:
@@ -301,7 +332,14 @@ void openCurrentLid() {
   showStatus(l1, l2);
   setColor(0, 0, 255);   // blue = waiting for the patient
   beep(150);
-  moveLid(a.compartment - 1, LID_OPEN);
+  moveLid(a.compartment - 1, motion.open, false, motion.sweepMs);
+  moveLid(a.compartment - 1, motion.rest, true, motion.returnMs);   // back quickly; the lid stays popped open
+}
+
+// Pull the string to shut the lid, then back to rest.
+void closeLid(int idx) {
+  moveLid(idx, motion.close, false, motion.sweepMs);
+  moveLid(idx, motion.rest, true, motion.sweepMs);
 }
 
 void startDose(const Dose &d) {
@@ -338,7 +376,7 @@ void finishDose(const char *reason) {
 }
 
 void onTaken() {
-  moveLid(cur.actions[curStep].compartment - 1, LID_REST);
+  closeLid(cur.actions[curStep].compartment - 1);
   cur.taken[curStep] = true;
   if (++curStep < cur.count) { openCurrentLid(); return; }
   finishDose(nullptr);
@@ -346,7 +384,7 @@ void onTaken() {
 
 // Safe window ran out while a lid was open: close it, the rest counts as failed.
 void onTimeout() {
-  moveLid(cur.actions[curStep].compartment - 1, LID_REST);
+  closeLid(cur.actions[curStep].compartment - 1);
   finishDose("timeout");
 }
 
@@ -470,6 +508,12 @@ void loop() {
   Dose d;
   if (curStep < 0 && xQueueReceive(doseQueue, &d, 0) == pdTRUE) startDose(d);
   bool pressed = takenPressed();      // read every loop so a button held while idle does not count
+  if (motionPending) {
+    motion = newMotion;
+    motionPending = false;
+    LOG("motion now open %d rest %d close %d, sweep %d return %d settle %d ms", motion.open, motion.rest,
+        motion.close, motion.sweepMs, motion.returnMs, motion.settleMs);
+  }
   if (remoteTaken) { remoteTaken = false; pressed = true; LOG("remote taken (pills/test/taken)"); }
   if (pressed) LOG("taken button pressed (%s)", curStep >= 0 ? "dose active" : "idle, ignored");
   if (curStep >= 0 && pressed) onTaken();
