@@ -2,13 +2,20 @@
 //
 // At dose time the server publishes pills/intake. The box opens the lid of each
 // compartment in turn, shows how many pills to take, and waits for the Taken button.
-// It reports "dispensed" when the first lid opens and "taken" after the last press.
+// On pills/status it sends "started" once when the dose starts, then ONE summary when
+// the dose ends (all taken, timed out, or too late).
 //
 // MQTT (contract: mqtt-spec.md from Martin; read "Raspberry Pi" as this ESP32)
 //   sub pills/intake         {"eventid":101,"timestamp":"...Z","safeTimeframeMinutes":30,
 //                             "actions":[{"compartment":3,"quantity":2}]}   compartment 1-6 = A-F
-//   pub pills/status         {"eventid":101,"status":"dispensed"|"taken","timestamp":"...Z"}
+//   pub pills/status         {"eventid":101,"status":"started","timestamp":"...Z"}   dose started
+//                            {"eventid":101,"status":"taken"|"partial"|"failed","timestamp":"...Z",
+//                             "results":[{"compartment":3,"quantity":2,"status":"taken"},
+//                                        {"compartment":5,"quantity":1,"status":"failed","reason":"timeout"}]}
+//                            reason: "timeout" = safe window ran out while the lid waited,
+//                                    "late"    = command arrived after the window, no lid opened
 //   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
+//   sub pills/test/taken     any payload = a Taken press (test only, not in the contract)
 //
 // Serial test protocol (USB, 115200 baud, one command per line):
 //   PC -> ESP32:  PING                                         -> PONG
@@ -66,6 +73,7 @@ struct Dose {
   time_t deadline;          // 0 = no late check
   int count;
   Action actions[NUM_COMPARTMENTS];
+  bool taken[NUM_COMPARTMENTS];   // per action, filled in as the patient presses Taken
 };
 
 QueueHandle_t doseQueue;    // MQTT task and serial -> loop()
@@ -80,6 +88,9 @@ Servo servos[NUM_COMPARTMENTS];
 int lidPos[NUM_COMPARTMENTS];
 
 esp_mqtt_client_handle_t mqtt = nullptr;
+// shortcut: pills/test/taken acts as a remote Taken press for testing; remove before the real product,
+// or anyone with the broker login could mark a dose as taken.
+volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
 
 const size_t MAX_LINE_LEN = 64;
 char lineBuf[MAX_LINE_LEN + 1];
@@ -154,12 +165,38 @@ time_t parseIso(const char *s) {
 }
 
 // ---------------- MQTT ----------------
-void publishStatus(long eventid, const char *status) {
-  if (mqtt == nullptr) { LOG("no mqtt, %s for %ld not sent", status, eventid); return; }
+// Once per dose, when the first lid opens (not per compartment).
+void publishStarted(long eventid) {
+  if (mqtt == nullptr) { LOG("no mqtt, started for %ld not sent", eventid); return; }
   char ts[25], msg[96];
   isoNow(ts, sizeof(ts));
-  snprintf(msg, sizeof(msg), "{\"eventid\":%ld,\"status\":\"%s\",\"timestamp\":\"%s\"}",
-           eventid, status, ts);
+  snprintf(msg, sizeof(msg), "{\"eventid\":%ld,\"status\":\"started\",\"timestamp\":\"%s\"}", eventid, ts);
+  esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
+  LOG("pub pills/status %s", msg);
+}
+
+// One summary per dose. Actions not marked taken are "failed" with `reason`.
+void publishSummary(const Dose &d, const char *reason) {
+  int nTaken = 0;
+  for (int i = 0; i < d.count; i++) nTaken += d.taken[i];
+  const char *overall = nTaken == d.count ? "taken" : nTaken == 0 ? "failed" : "partial";
+  if (mqtt == nullptr) { LOG("no mqtt, %s for %ld not sent", overall, d.eventid); return; }
+
+  char ts[25], msg[512];
+  isoNow(ts, sizeof(ts));
+  JsonDocument doc;
+  doc["eventid"] = d.eventid;
+  doc["status"] = overall;
+  doc["timestamp"] = ts;
+  JsonArray results = doc["results"].to<JsonArray>();
+  for (int i = 0; i < d.count; i++) {
+    JsonObject r = results.add<JsonObject>();
+    r["compartment"] = d.actions[i].compartment;
+    r["quantity"] = d.actions[i].quantity;
+    r["status"] = d.taken[i] ? "taken" : "failed";
+    if (!d.taken[i]) r["reason"] = reason;
+  }
+  serializeJson(doc, msg, sizeof(msg));   // 6 results fit in ~450 bytes
   // shortcut: esp-mqtt drops a stored QoS 1 message after ~30 s offline; sprint 2 failure handling.
   esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
   LOG("pub pills/status %s", msg);
@@ -205,6 +242,7 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
       LOG("mqtt connected (session present: %d)", e->session_present);
       esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"online\":true}", 0, 1, 0);
       esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
+      esp_mqtt_client_subscribe(mqtt, "pills/test/taken", 0);  // QoS 0: no stale presses after a reconnect
       break;
     case MQTT_EVENT_DISCONNECTED:
       LOG("mqtt disconnected");
@@ -213,6 +251,8 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
       if (e->topic_len == 12 && strncmp(e->topic, "pills/intake", 12) == 0) {
         if (e->data_len != e->total_data_len) LOG("dispense: message too big, dropped");
         else handleDispenseJson(e->data, e->data_len);
+      } else if (e->topic_len == 16 && strncmp(e->topic, "pills/test/taken", 16) == 0) {
+        remoteTaken = true;
       }
       break;
     case MQTT_EVENT_ERROR:
@@ -266,29 +306,48 @@ void openCurrentLid() {
 
 void startDose(const Dose &d) {
   if (d.fromMqtt && alreadySeen(d.eventid)) { LOG("dispense %ld: duplicate, ignored", d.eventid); return; }
-  // What to report for a late dose is still open with Martin; for now: don't open, just log.
   if (d.deadline > 0 && timeValid() && time(nullptr) > d.deadline) {
-    LOG("dispense %ld: too late, not opened", d.eventid); return;
+    LOG("dispense %ld: too late, not opened", d.eventid);
+    if (d.fromMqtt) publishSummary(d, "late");
+    return;
   }
   cur = d;
   curStep = 0;
   openCurrentLid();
-  if (cur.fromMqtt) publishStatus(cur.eventid, "dispensed");
+  if (cur.fromMqtt) publishStarted(cur.eventid);
   else { Serial.print("OK "); Serial.println(cur.eventid); }
+}
+
+// Dose over: report once, back to idle.
+void finishDose(const char *reason) {
+  if (cur.fromMqtt) publishSummary(cur, reason);
+  curStep = -1;
+  bool allTaken = cur.taken[cur.count - 1];   // the last one is only taken if all before it were
+  LOG("dose %ld %s", cur.eventid, allTaken ? "taken" : reason);
+  if (allTaken) {
+    setColor(0, 255, 0);   // green = done
+    showStatus("Thank you!", "Dose taken");
+    beep(100); delay(100); beep(100);
+  } else {
+    setColor(255, 0, 0);   // red = missed
+    showStatus("Dose missed", "Caregiver told");
+    beep(600);
+  }
+  delay(1500);
+  showIdle();
 }
 
 void onTaken() {
   moveLid(cur.actions[curStep].compartment - 1, LID_REST);
+  cur.taken[curStep] = true;
   if (++curStep < cur.count) { openCurrentLid(); return; }
+  finishDose(nullptr);
+}
 
-  if (cur.fromMqtt) publishStatus(cur.eventid, "taken");
-  LOG("dose %ld taken", cur.eventid);
-  curStep = -1;
-  setColor(0, 255, 0);   // green = done
-  showStatus("Thank you!", "Dose taken");
-  beep(100); delay(100); beep(100);
-  delay(1500);
-  showIdle();
+// Safe window ran out while a lid was open: close it, the rest counts as failed.
+void onTimeout() {
+  moveLid(cur.actions[curStep].compartment - 1, LID_REST);
+  finishDose("timeout");
 }
 
 // ---------------- Serial commands ----------------
@@ -411,5 +470,8 @@ void loop() {
   Dose d;
   if (curStep < 0 && xQueueReceive(doseQueue, &d, 0) == pdTRUE) startDose(d);
   bool pressed = takenPressed();      // read every loop so a button held while idle does not count
+  if (remoteTaken) { remoteTaken = false; pressed = true; LOG("remote taken (pills/test/taken)"); }
+  if (pressed) LOG("taken button pressed (%s)", curStep >= 0 ? "dose active" : "idle, ignored");
   if (curStep >= 0 && pressed) onTaken();
+  else if (curStep >= 0 && cur.deadline > 0 && timeValid() && time(nullptr) > cur.deadline) onTimeout();
 }
