@@ -260,7 +260,9 @@ def lan_ip():
 
 
 def start_tunnel():
-    exe = shutil.which("cloudflared") or (str(HERE / "cloudflared.exe") if (HERE / "cloudflared.exe").exists() else None)
+    # PATH first; then next to this file; then winget's install folder (shells opened before the install miss it on PATH)
+    spots = [HERE / "cloudflared.exe", Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")]
+    exe = shutil.which("cloudflared") or next((str(x) for x in spots if x.exists()), None)
     if not exe:
         with lock:
             state["public_url"] = f"http://{lan_ip()}:{PHONE_PORT}"
