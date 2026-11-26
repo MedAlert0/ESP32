@@ -115,26 +115,26 @@ assert ds.client.sent[-1][0] == "pills/test/taken"
 M = dict(ds.MOTION)
 for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion": M},
             {"session_min": 2, "motion": {**M, "open": 200}},           # past the servo's 180
-            {"session_min": 2, "motion": {**M, "rest": 70}},          # rest past open: lid would turn the wrong way
+            {"session_min": 2, "motion": {**M, "rest": M["open"]}},   # rest not below open: lid would turn the wrong way
             {"session_min": 2, "motion": {**M, "sweep_ms": 10}},
             {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
     assert call(L + "/api/settings", bad)[0] == 400, bad
 assert ds.client.sent[-1][0] == "pills/test/taken"
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
-assert ds.client.sent[-1] == ("pills/test/motion", "70 20 5 500 300 200")
+assert ds.client.sent[-1] == ("pills/test/motion", "70 65 31 500 300 200")
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 150}})[0] == 200  # no 90 cap any more
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "close": 40}})[0] == 200  # close may sit past rest
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
 assert "Max-Age=300" in h["Set-Cookie"]
 
 
-# QR toggle: Expo mode points at Expo Go on this laptop, toggling again goes back to the demo
+# QR toggle: app mode points at the MobileApp web version on this laptop, toggling again goes back to the demo
 assert call(L + "/api/qr", {})[0] == 200
 _, _, b = call(L + "/api/state")
-assert json.loads(b)["url"].startswith("exp://") and json.loads(b)["url"].endswith(":8081"), b
+assert json.loads(b)["url"].startswith("http://") and json.loads(b)["url"].endswith(":8090"), b
 call(L + "/api/qr", {})
 _, _, b = call(L + "/api/state")
-assert not (json.loads(b)["url"] or "").startswith("exp://"), b
+assert not (json.loads(b)["url"] or "").endswith(":8090"), b
 
 # tuning rights: a normal phone can't tune, an allowed one can, and losing the right stops it again
 _, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
@@ -149,7 +149,7 @@ assert json.loads(b)["tuner"] and "Max-Age=" in h["Set-Cookie"]           # cook
 assert int(h["Set-Cookie"].split("Max-Age=")[1].split(";")[0]) > 60 * 60
 assert call(P + "/api/motion", {"motion": {**good, "rest": 80}}, tc)[0] == 400   # still checked
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 200
-assert ds.client.sent[-1] == ("pills/test/motion", "66 20 5 500 200 200")
+assert ds.client.sent[-1] == ("pills/test/motion", "66 65 31 500 500 200")
 assert call(L + "/api/allow", {"id": me["id"], "allow": False})[0] == 200
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
 assert call(L + "/api/allow", {"id": 9999, "allow": True})[0] == 404

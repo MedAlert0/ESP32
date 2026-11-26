@@ -39,7 +39,7 @@ KEY = rnd.token_bytes(32)      # new on every start, so old QR codes and session
 WINDOW_S = 30                  # one QR code per window; accepted for this window and the previous one
 SESSION_S = 2 * 60             # default; a phone must rescan after this
 # Lid motion, same defaults and limits as main.cpp (LID_* / *_MS and motionOk); order matters for the payload.
-MOTION = {"open": 58, "rest": 20, "close": 5, "sweep_ms": 500, "return_ms": 200, "settle_ms": 200}
+MOTION = {"open": 172, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200}  # tuned on the real box; same as main.cpp
 MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180),
                  "sweep_ms": (50, 3000), "return_ms": (50, 3000), "settle_ms": (0, 1000)}
 DOSE_TIMEOUT_S = 180           # free the box if nobody presses Taken
@@ -52,8 +52,8 @@ TUNER_S = 2 * 60 * 60          # a phone allowed to tune keeps its session this 
 next_phone = [1]
 state = {"enabled": True, "public_url": None, "dose": None, "log": [],
          "session_s": SESSION_S, "motion": dict(MOTION),
-         "qr": "demo"}                          # "expo" = QR opens the MobileApp in Expo Go instead
-EXPO_PORT = 8081               # `npx expo start` in the MobileApp repo
+         "qr": "demo"}                          # "expo" = QR opens the MobileApp (web version) in the phone's browser instead
+EXPO_PORT = 8090               # `npm run demo` in the MobileApp repo; not 8081, Expo Go grabs links on that port
 client = None
 
 
@@ -256,7 +256,7 @@ class Presenter(Handler):
                 w = int(time.time() // WINDOW_S)
                 url = f"{state['public_url']}/?c={code(w)}" if state["public_url"] else None
                 if state["qr"] == "expo":
-                    url = f"exp://{lan_ip()}:{EXPO_PORT}"   # shortcut: same Wi-Fi only; use `expo start --tunnel` + its URL to go wider
+                    url = f"http://{lan_ip()}:{EXPO_PORT}"   # shortcut: same Wi-Fi only; use `expo start --tunnel` + its URL to go wider
                 return self.json(200, {**public_state(), "url": url, "public_url": state["public_url"],
                                        "next_code_in": round(WINDOW_S - time.time() % WINDOW_S),
                                        "sessions": len(sessions), "log": state["log"][-40:],

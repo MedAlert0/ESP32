@@ -114,9 +114,9 @@
     qrBox.style.visibility = s.url && s.enabled ? 'visible' : 'hidden';
     document.getElementById('paused').style.display = s.enabled ? 'none' : 'block';
     const expo = s.qr === 'expo';
-    document.getElementById('qrmode').textContent = expo ? 'QR: Expo app' : 'QR: demo page';
-    document.querySelector('.qr p').textContent = expo ? 'Open in Expo Go to try the MedAlert app' : 'Scan, pick a box, and watch the lid open';
-    document.getElementById('url').textContent = expo ? `${s.url} · run "npx expo start" in MobileApp, same Wi-Fi`
+    document.getElementById('qrmode').textContent = expo ? 'QR: MedAlert app' : 'QR: demo page';
+    document.querySelector('.qr p').textContent = expo ? 'Scan to try the MedAlert app in your browser' : 'Scan, pick a box, and watch the lid open';
+    document.getElementById('url').textContent = expo ? `${s.url} · run "npm run demo" in MobileApp, same Wi-Fi`
                                                : s.public_url ? `${s.public_url} · new code in ${s.next_code_in}s`
                                                               : 'Waiting for the public link…';
     document.getElementById('toggle').textContent = s.enabled ? 'Pause demo' : 'Resume demo';

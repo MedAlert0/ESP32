@@ -16,7 +16,7 @@
 //                                    "late"    = command arrived after the window, no lid opened
 //   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
 //   sub pills/test/taken     any payload = a Taken press (test only, not in the contract)
-//   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "58 20 5 500 200 200"
+//   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
 //                            (test only, back to the LID_* / *_MS defaults on restart)
 //
 // Serial test protocol (USB, 115200 baud, one command per line):
@@ -63,11 +63,12 @@ const int CH_R = 10, CH_G = 11, CH_B = 12, CH_BUZ = 14;
 // Angles from Svilen's model; tune on the real box, stay short of any hard stop.
 // The servo only flicks: open -> straight back to rest lets the lid pop open, and on Taken
 // a short turn past rest (LID_CLOSE) pulls the string to close it, then back to rest.
-const int LID_REST = 20;
-const int LID_OPEN = 58;
-const int LID_CLOSE = 5;         // the old rest angle, so it's a position the box already reached
+// Current values were tuned live on the box with the demo's sliders; keep demo_server.py's MOTION the same.
+const int LID_REST = 65;
+const int LID_OPEN = 172;
+const int LID_CLOSE = 31;        // below rest: pulls the string the other way to shut the lid
 const int SWEEP_MS = 500;        // slow sweep, so the lid isn't slammed
-const int RETURN_MS = 200;       // quicker sweep back to rest after opening (a straight jump was too violent)
+const int RETURN_MS = 500;       // sweep back to rest after opening (a straight jump was too violent)
 const int SETTLE_MS = 200;       // push a little longer, then release even if it stalled
 const int MAX_QUANTITY = 10;     // also in kiosk.py, kiosk/index.html, fake_esp32.py
 
