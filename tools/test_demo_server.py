@@ -114,15 +114,16 @@ assert ds.client.sent[-1][0] == "pills/test/taken"
 # settings: bad values refused and not sent; good ones change new sessions and the lid motion
 M = dict(ds.MOTION)
 for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion": M},
-            {"session_min": 2, "motion": {**M, "open": 150}},
+            {"session_min": 2, "motion": {**M, "open": 200}},           # past the servo's 180
             {"session_min": 2, "motion": {**M, "rest": 70}},          # rest past open: lid would turn the wrong way
-            {"session_min": 2, "motion": {**M, "close": 25}},         # close past rest
             {"session_min": 2, "motion": {**M, "sweep_ms": 10}},
             {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
     assert call(L + "/api/settings", bad)[0] == 400, bad
 assert ds.client.sent[-1][0] == "pills/test/taken"
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
 assert ds.client.sent[-1] == ("pills/test/motion", "70 20 5 500 300 200")
+assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 150}})[0] == 200  # no 90 cap any more
+assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "close": 40}})[0] == 200  # close may sit past rest
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
 assert "Max-Age=300" in h["Set-Cookie"]
 

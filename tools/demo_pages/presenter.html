@@ -75,7 +75,7 @@
   document.getElementById('qrmode').onclick = () => post('/api/qr');
   const smin = document.getElementById('smin');
   // [key, label, min, max, step, unit]; a one-item row is a heading. The server and the box check the limits again.
-  const SLIDERS = [['Angles'], ['open', 'Open', 1, 90, 1, '°'], ['rest', 'Rest', 1, 89, 1, '°'], ['close', 'Close pull', 0, 88, 1, '°'],
+  const SLIDERS = [['Angles'], ['open', 'Open', 1, 180, 1, '°'], ['rest', 'Rest', 0, 179, 1, '°'], ['close', 'Close pull', 0, 180, 1, '°'],
                    ['Speed'], ['sweep_ms', 'Open + close sweep', 50, 3000, 10, ' ms'],
                    ['return_ms', 'Return after open', 50, 3000, 10, ' ms'], ['settle_ms', 'Hold before going limp', 0, 1000, 10, ' ms']];
   const motionBox = document.getElementById('motion'), sliders = {};

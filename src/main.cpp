@@ -103,9 +103,10 @@ Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS};
 Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
 volatile bool motionPending = false;
 
-// Same limits as demo_server.py. Order close < rest < open keeps every turn going the right way.
+// Same limits as demo_server.py. rest < open keeps the open turn going the right way; close can be on
+// either side of rest (whichever way the string needs pulling).
 bool motionOk(const Motion &m) {
-  return 0 <= m.close && m.close < m.rest && m.rest < m.open && m.open <= 90   // past ~90 the lid may hit its stop
+  return 0 <= m.close && m.close <= 180 && m.rest < m.open && m.open <= 180   // servo range; mind the lid's hard stop when tuning
       && 50 <= m.sweepMs && m.sweepMs <= 3000 && 50 <= m.returnMs && m.returnMs <= 3000
       && 0 <= m.settleMs && m.settleMs <= 1000;
 }

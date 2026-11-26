@@ -40,7 +40,7 @@ WINDOW_S = 30                  # one QR code per window; accepted for this windo
 SESSION_S = 2 * 60             # default; a phone must rescan after this
 # Lid motion, same defaults and limits as main.cpp (LID_* / *_MS and motionOk); order matters for the payload.
 MOTION = {"open": 58, "rest": 20, "close": 5, "sweep_ms": 500, "return_ms": 200, "settle_ms": 200}
-MOTION_LIMITS = {"open": (1, 90), "rest": (1, 89), "close": (0, 88),
+MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180),
                  "sweep_ms": (50, 3000), "return_ms": (50, 3000), "settle_ms": (0, 1000)}
 DOSE_TIMEOUT_S = 180           # free the box if nobody presses Taken
 FINAL = ("taken", "partial", "failed")   # the box sends one summary when the dose ends
@@ -102,8 +102,8 @@ def set_motion(raw, who):
     except (KeyError, TypeError, ValueError):
         return "numbers please"
     bad = [k for k, (lo, hi) in MOTION_LIMITS.items() if not lo <= m[k] <= hi]
-    if bad or not m["close"] < m["rest"] < m["open"]:
-        return f"out of range: {', '.join(bad) or 'angles must be close < rest < open'}"
+    if bad or not m["rest"] < m["open"]:
+        return f"out of range: {', '.join(bad) or 'rest must be below open'}"
     state["motion"] = m
     client.publish("pills/test/motion", " ".join(str(m[k]) for k in MOTION), qos=1)
     log(f"{who}: motion {' '.join(f'{k}={v}' for k, v in m.items())}")
