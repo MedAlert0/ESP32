@@ -135,7 +135,25 @@ call(L + "/api/qr", {})
 _, _, b = call(L + "/api/state")
 assert not (json.loads(b)["url"] or "").startswith("exp://"), b
 
+# tuning rights: a normal phone can't tune, an allowed one can, and losing the right stops it again
+_, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
+tc = h["Set-Cookie"].split(";")[0]
+good = {**ds.MOTION, "open": 66}
+assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
+me = [p for p in json.loads(call(L + "/api/state")[2])["phones"] if not p["tuner"]][-1]
+assert "phone" in me["name"].lower() and "s=" not in json.dumps(me)     # no cookie values on the presenter
+assert call(L + "/api/allow", {"id": me["id"], "allow": True})[0] == 200
+st, h, b = call(P + "/api/status", cookie=tc)
+assert json.loads(b)["tuner"] and "Max-Age=" in h["Set-Cookie"]           # cookie kept alive past 2 min
+assert int(h["Set-Cookie"].split("Max-Age=")[1].split(";")[0]) > 60 * 60
+assert call(P + "/api/motion", {"motion": {**good, "rest": 80}}, tc)[0] == 400   # still checked
+assert call(P + "/api/motion", {"motion": good}, tc)[0] == 200
+assert ds.client.sent[-1] == ("pills/test/motion", "66 20 5 500 200 200")
+assert call(L + "/api/allow", {"id": me["id"], "allow": False})[0] == 200
+assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
+assert call(L + "/api/allow", {"id": 9999, "allow": True})[0] == 404
+
 # the phone port must not serve the presenter API (nor the QR toggle)
-assert call(P + "/api/qr", {})[0] == 404
+assert call(P + "/api/qr", {})[0] == 404 and call(P + "/api/allow", {"id": 1, "allow": True})[0] == 404
 assert call(P + "/api/state")[0] == 404 and call(P + "/api/toggle", {})[0] == 404
 print("all demo_server checks passed")

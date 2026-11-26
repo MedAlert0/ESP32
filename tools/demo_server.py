@@ -47,6 +47,9 @@ FINAL = ("taken", "partial", "failed")   # the box sends one summary when the do
 
 lock = threading.Lock()
 sessions = {}                  # cookie value -> expiry time
+phones = {}                    # cookie value -> {"id", "name", "tuner"}; the presenter only ever sees the id
+TUNER_S = 2 * 60 * 60          # a phone allowed to tune keeps its session this long, so the right doesn't vanish
+next_phone = [1]
 state = {"enabled": True, "public_url": None, "dose": None, "log": [],
          "session_s": SESSION_S, "motion": dict(MOTION),
          "qr": "demo"}                          # "expo" = QR opens the MobileApp in Expo Go instead
@@ -90,6 +93,28 @@ def on_message(c, userdata, msg):
         if d and m.get("eventid") == d["eventid"] and s in FINAL and d["status"] == "sent":
             d["status"] = s
             log(f"box: {s} (event {d['eventid']})")
+
+
+def set_motion(raw, who):
+    """Check and send a lid motion. Returns an error string, or None when it went out. Call with lock held."""
+    try:
+        m = {k: int(raw[k]) for k in MOTION}
+    except (KeyError, TypeError, ValueError):
+        return "numbers please"
+    bad = [k for k, (lo, hi) in MOTION_LIMITS.items() if not lo <= m[k] <= hi]
+    if bad or not m["close"] < m["rest"] < m["open"]:
+        return f"out of range: {', '.join(bad) or 'angles must be close < rest < open'}"
+    state["motion"] = m
+    client.publish("pills/test/motion", " ".join(str(m[k]) for k in MOTION), qos=1)
+    log(f"{who}: motion {' '.join(f'{k}={v}' for k, v in m.items())}")
+    return None
+
+
+def device(ua):
+    for word in ("iPhone", "iPad", "Android", "Windows", "Mac"):
+        if word in ua:
+            return word
+    return "phone"
 
 
 def parse_actions(body):
@@ -154,12 +179,14 @@ class Handler(BaseHTTPRequestHandler):
 
 class Phone(Handler):
     def has_session(self):
+        """The phone's cookie value if its session is live, else None."""
         c = SimpleCookie(self.headers.get("Cookie", "")).get("s")
         with lock:
             now = time.time()
             for k in [k for k, exp in sessions.items() if exp < now]:
                 del sessions[k]
-            return bool(c) and c.value in sessions
+                phones.pop(k, None)
+            return c.value if c and c.value in sessions else None
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -170,22 +197,43 @@ class Phone(Handler):
                 with lock:
                     n = state["session_s"]
                     sessions[s] = time.time() + n
+                    pid, next_phone[0] = next_phone[0], next_phone[0] + 1
+                    phones[s] = {"id": pid, "name": f"Phone {pid} · {device(self.headers.get('User-Agent', ''))}",
+                                 "tuner": False}
+                    log(f"{phones[s]['name']} scanned in")
                 cookie = f"s={s}; Max-Age={n}; Path=/; HttpOnly; SameSite=Lax"
                 return self.reply(303, headers={"Location": "/", "Set-Cookie": cookie})
             return self.page("phone.html" if self.has_session() else "scan.html")
         if u.path == "/api/status":
-            if not self.has_session():
+            s = self.has_session()
+            if not s:
                 return self.json(401, {"error": "Scan the QR code on the screen"})
             with lock:
-                return self.json(200, public_state())
+                p = phones.get(s, {})
+                out = {**public_state(), "name": p.get("name"), "tuner": p.get("tuner", False)}
+                if not out["tuner"]:
+                    return self.json(200, out)
+                out["motion"] = state["motion"]
+                # the cookie was issued for 2 minutes; keep it alive as long as the server-side session
+                left = max(1, round(sessions[s] - time.time()))
+                return self.reply(200, json.dumps(out).encode(), "application/json",
+                                  {"Set-Cookie": f"s={s}; Max-Age={left}; Path=/; HttpOnly; SameSite=Lax"})
         self.reply(404, b"not found")
 
     def do_POST(self):
-        if self.path != "/api/dose":
+        if self.path not in ("/api/dose", "/api/motion"):
             return self.reply(404, b"not found")
-        if not self.has_session():
+        s = self.has_session()
+        if not s:
             return self.json(401, {"error": "Scan the QR code on the screen"})
         body = self.body()
+        if self.path == "/api/motion":
+            with lock:
+                p = phones.get(s)
+                if not p or not p["tuner"]:   # checked here, not just hidden on the page
+                    return self.json(403, {"error": "The presenter hasn't allowed this phone to tune"})
+                err = set_motion((body or {}).get("motion"), p["name"])
+                return self.json(400, {"error": err}) if err else self.json(200, {"motion": state["motion"]})
         actions = parse_actions(body) if body is not None else None
         if actions is None:
             return self.json(400, {"error": "Pick 1 to 6 boxes with 1 to 10 pills"})
@@ -213,6 +261,8 @@ class Presenter(Handler):
                                        "next_code_in": round(WINDOW_S - time.time() % WINDOW_S),
                                        "sessions": len(sessions), "log": state["log"][-40:],
                                        "session_min": state["session_s"] / 60, "motion": state["motion"],
+                                       "phones": [{**p, "left_s": round(sessions[k] - time.time())}
+                                                  for k, p in phones.items() if k in sessions],
                                        "qr": state["qr"]})
         self.reply(404, b"not found")
 
@@ -222,17 +272,24 @@ class Presenter(Handler):
             if self.path == "/api/settings":
                 try:
                     session_s = round(float(body["session_min"]) * 60)
-                    m = {k: int(body["motion"][k]) for k in MOTION}
                 except (KeyError, TypeError, ValueError):
                     return self.json(400, {"error": "numbers please"})
                 if not 30 <= session_s <= 30 * 60:
                     return self.json(400, {"error": "phone session 0.5-30 min"})
-                bad = [k for k, (lo, hi) in MOTION_LIMITS.items() if not lo <= m[k] <= hi]
-                if bad or not m["close"] < m["rest"] < m["open"]:
-                    return self.json(400, {"error": f"out of range: {', '.join(bad) or 'angles must be close < rest < open'}"})
-                state["session_s"], state["motion"] = session_s, m
-                client.publish("pills/test/motion", " ".join(str(m[k]) for k in MOTION), qos=1)
-                log(f"presenter: phone session {session_s}s (new scans), motion {m}")
+                err = set_motion(body.get("motion"), "presenter")
+                if err:
+                    return self.json(400, {"error": err})
+                state["session_s"] = session_s
+                log(f"presenter: phone session {session_s}s (new scans)")
+            elif self.path == "/api/allow":
+                k = next((k for k, p in phones.items() if p["id"] == body.get("id")), None)
+                if k is None or k not in sessions:
+                    return self.json(404, {"error": "That phone is gone"})
+                p = phones[k]
+                p["tuner"] = bool(body.get("allow"))
+                if p["tuner"]:
+                    sessions[k] = max(sessions[k], time.time() + TUNER_S)
+                log(f"presenter: {p['name']} {'may tune' if p['tuner'] else 'may no longer tune'}")
             elif self.path == "/api/toggle":
                 state["enabled"] = not state["enabled"]
                 log("demo " + ("on" if state["enabled"] else "paused"))
@@ -247,6 +304,7 @@ class Presenter(Handler):
                 log("presenter: box marked free")
             elif self.path == "/api/kick":
                 sessions.clear()
+                phones.clear()
                 log("presenter: all phones logged out")
             else:
                 return self.reply(404, b"not found")

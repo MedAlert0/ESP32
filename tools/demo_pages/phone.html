@@ -36,6 +36,11 @@
   .go:disabled { background: #c9b8be; }
   .err { color: #b3261e; font-size: 14px; min-height: 20px; margin-top: 10px; text-align: center; }
   footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px 16px 28px; }
+  #tune { display: none; background: var(--card); border-radius: 14px; padding: 16px; margin-top: 20px; }
+  #tune h2 { margin-top: 0; }
+  .slider { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 14px; margin-bottom: 10px; }
+  .slider input { grid-column: 1 / -1; width: 100%; accent-color: var(--brand); }
+  .slider output { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -49,6 +54,12 @@
   <div class="grid" id="grid"></div>
   <button class="go" id="go" disabled>Open the box</button>
   <div class="err" id="err"></div>
+  <section id="tune">
+    <h2>Lid motion (the presenter allowed you to tune)</h2>
+    <div id="sliders"></div>
+    <button class="go" id="savemotion">Send to the box</button>
+    <div class="err" id="tuneerr"></div>
+  </section>
 </main>
 <footer>The real app plans doses ahead. In this demo the box opens straight away.</footer>
 <script>
@@ -70,6 +81,36 @@
     grid.appendChild(el);
   });
 
+  // Same limits as the server and the box, which check them again.
+  const SLIDERS = [['open', 'Open', 1, 90, 1, '°'], ['rest', 'Rest', 1, 89, 1, '°'], ['close', 'Close pull', 0, 88, 1, '°'],
+                   ['sweep_ms', 'Open + close sweep', 50, 3000, 10, ' ms'], ['return_ms', 'Return after open', 50, 3000, 10, ' ms'],
+                   ['settle_ms', 'Hold before going limp', 0, 1000, 10, ' ms']];
+  const tune = document.getElementById('tune'), sliderBox = document.getElementById('sliders'), sliders = {};
+  for (const [key, label, min, max, step, unit] of SLIDERS) {
+    sliderBox.insertAdjacentHTML('beforeend', `<div class="slider"><label for="m_${key}">${label}</label><output id="o_${key}"></output>
+      <input id="m_${key}" type="range" min="${min}" max="${max}" step="${step}"></div>`);
+    const input = document.getElementById('m_' + key), out = document.getElementById('o_' + key);
+    input.oninput = () => out.textContent = input.value + unit;
+    sliders[key] = input;
+  }
+  let shownMotion = '';
+  function renderTune(s) {
+    tune.style.display = s.tuner ? 'block' : 'none';
+    if (!s.tuner || JSON.stringify(s.motion) === shownMotion || sliderBox.contains(document.activeElement)) return;
+    for (const k in sliders) { sliders[k].value = s.motion[k]; sliders[k].oninput(); }
+    shownMotion = JSON.stringify(s.motion);
+  }
+  document.getElementById('savemotion').onclick = async () => {
+    const tuneErr = document.getElementById('tuneerr');
+    tuneErr.textContent = '';
+    const motion = Object.fromEntries(Object.entries(sliders).map(([k, i]) => [k, +i.value]));
+    try {
+      const r = await fetch('/api/motion', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                             body: JSON.stringify({ motion }) });
+      tuneErr.textContent = r.ok ? 'Sent ✓' : (await r.json()).error;
+    } catch (e) { tuneErr.textContent = 'No connection'; }
+  };
+
   let last = null;
   const go = document.getElementById('go'), err = document.getElementById('err'), box = document.getElementById('status');
   function refresh() { go.disabled = !last || !last.enabled || last.busy || !Object.keys(picked).length; }
@@ -86,6 +127,7 @@
       sub = 'A caregiver would be told which boxes were not taken'; }
     box.className = 'status' + (ok ? ' ok' : '');
     box.innerHTML = `<b>${title}</b><span>${sub}</span>`;
+    renderTune(s);
     refresh();
   }
 
