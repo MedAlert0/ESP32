@@ -136,6 +136,16 @@ call(L + "/api/qr", {})
 _, _, b = call(L + "/api/state")
 assert not (json.loads(b)["url"] or "").endswith(":8090"), b
 
+# new public link: clears the old one (QR hidden) and starts a fresh tunnel; phones can't trigger it
+started, real_start, old_url = [], ds.start_tunnel, ds.state["public_url"]
+ds.start_tunnel = lambda: started.append(1)
+ds.state["public_url"] = "https://old.trycloudflare.com"
+assert call(P + "/api/tunnel", {})[0] == 404
+assert call(L + "/api/tunnel", {})[0] == 200
+time.sleep(0.2)
+assert started == [1] and json.loads(call(L + "/api/state")[2])["url"] is None
+ds.start_tunnel, ds.state["public_url"] = real_start, old_url
+
 # tuning rights: a normal phone can't tune, an allowed one can, and losing the right stops it again
 _, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
 tc = h["Set-Cookie"].split(";")[0]

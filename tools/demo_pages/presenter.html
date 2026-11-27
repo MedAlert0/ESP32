@@ -52,6 +52,7 @@
       <button id="reset">Mark box free</button>
       <button id="kick">Log out all phones</button>
       <button id="qrmode">QR: demo page</button>
+      <button id="tunnel" title="Use when the public link stops working; phones then scan the new QR">New public link</button>
     </div>
     <div class="row settings">
       <label>Phone session (min) <input id="smin" type="number" min="0.5" max="30" step="0.5"></label>
@@ -72,6 +73,7 @@
   document.getElementById('toggle').onclick = () => post('/api/toggle');
   document.getElementById('reset').onclick = () => post('/api/reset');
   document.getElementById('kick').onclick = () => post('/api/kick');
+  document.getElementById('tunnel').onclick = () => post('/api/tunnel');
   document.getElementById('qrmode').onclick = () => post('/api/qr');
   const smin = document.getElementById('smin');
   // [key, label, min, max, step, unit]; a one-item row is a heading. The server and the box check the limits again.

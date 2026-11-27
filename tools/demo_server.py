@@ -25,6 +25,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.request
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -302,6 +303,11 @@ class Presenter(Handler):
             elif self.path == "/api/reset":
                 state["dose"] = None
                 log("presenter: box marked free")
+            elif self.path == "/api/tunnel":
+                # quick tunnels drop now and then (network change, Cloudflare side); this swaps in a fresh one
+                state["public_url"] = None   # hides the QR until the new link is up
+                threading.Thread(target=start_tunnel, daemon=True).start()
+                log("presenter: getting a new public link")
             elif self.path == "/api/kick":
                 sessions.clear()
                 phones.clear()
@@ -317,6 +323,9 @@ def lan_ip():
         return s.getsockname()[0]
 
 
+tunnel = [None]  # the running cloudflared, so a new link can replace it
+
+
 def start_tunnel():
     # PATH first; then next to this file; then winget's install folder (shells opened before the install miss it on PATH)
     spots = [HERE / "cloudflared.exe", Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")]
@@ -326,15 +335,37 @@ def start_tunnel():
             state["public_url"] = f"http://{lan_ip()}:{PHONE_PORT}"
             log(f"no cloudflared: QR points at {state['public_url']} (same Wi-Fi only)")
         return
+    if tunnel[0]:
+        tunnel[0].terminate()
     p = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://localhost:{PHONE_PORT}"],
                          stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    tunnel[0] = p
     atexit.register(p.terminate)
+    found = False
     for line in p.stderr:  # keep reading so the pipe never fills up
         m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-        if m and not state["public_url"]:
-            with lock:
-                state["public_url"] = m.group(0)
-                log(f"online at {m.group(0)}")
+        if m and not found:
+            found = True
+            threading.Thread(target=publish_when_live, args=(m.group(0), p), daemon=True).start()
+
+
+def publish_when_live(url, p):
+    # cloudflared prints the link before its name exists in DNS; a phone (or this laptop) that looks it up
+    # too early remembers "no such host" for minutes. Ask Cloudflare's DNS directly until it answers.
+    q = urllib.request.Request(f"https://cloudflare-dns.com/dns-query?name={urlparse(url).hostname}&type=A",
+                               headers={"accept": "application/dns-json"})
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(q, timeout=5) as r:
+                if json.load(r).get("Answer"):
+                    break
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    with lock:
+        if tunnel[0] is p and not state["public_url"]:   # a replaced tunnel never sets its old link
+            state["public_url"] = url
+            log(f"online at {url}")
 
 
 def main():
