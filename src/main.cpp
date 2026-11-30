@@ -14,8 +14,14 @@
 //                                        {"compartment":5,"quantity":1,"status":"failed","reason":"timeout"}]}
 //                            reason: "timeout" = safe window ran out while the lid waited,
 //                                    "late"    = command arrived after the window, no lid opened
+//                                    "power"   = the box was off when the window ran out (new, agree with Martin)
 //   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
-//   sub pills/test/taken     any payload = a Taken press (test only, not in the contract)
+//   pub pills/system/status/problem   retained, QoS 1 (our proposal, agree with Martin)
+//                            {"status":"problem","timestamp":"...Z"}  Failed button pressed: motors off,
+//                                    lids are opened by hand, reminders/LCD/buzzer/Taken keep working.
+//                                    Sent again on every reconnect while the problem lasts.
+//                            {"status":"fixed","timestamp":"...Z"}    Failed button held 3 s: motors back on
+//   sub pills/test/taken    any payload = a Taken press (test only, not in the contract)
 //   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
 //                            (test only, back to the LID_* / *_MS defaults on restart)
 //
@@ -35,6 +41,9 @@
 #include <LiquidCrystal.h>
 #include <ESP32Servo.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <esp_sntp.h>
 #include "mqtt_client.h"
 #include "secrets.h"
 #include "ca_cert.h"
@@ -47,6 +56,11 @@ LiquidCrystal lcd(19, 23, 18, 32, 33, 25); // RS, E, D4, D5, D6, D7
 
 const int R = 14, G = 26, B = 27, BUZ = 4;
 const int TAKEN_BUTTON = 34;  // input only, needs an external pull-up; pressed = LOW
+const int FAILED_BUTTON = 35; // same: input only, external 10k pull-up to 3.3 V; pressed = LOW
+// RTC: DS3231, I2C address 0x68, on 3V3 (fine for this chip). 21/22, the usual I2C pins, drive servos D and E.
+// 15 and 5 are strapping pins, but both want to be high at boot, which the I2C pull-ups give them.
+const int RTC_SDA = 15, RTC_SCL = 5;
+const uint8_t RTC_ADDR = 0x68;
 
 // Compartments A-F are numbered 1-6. -1 = servo not wired yet.
 const int NUM_COMPARTMENTS = 6;
@@ -71,6 +85,7 @@ const int SWEEP_MS = 500;        // slow sweep, so the lid isn't slammed
 const int RETURN_MS = 500;       // sweep back to rest after opening (a straight jump was too violent)
 const int SETTLE_MS = 200;       // push a little longer, then release even if it stalled
 const int MAX_QUANTITY = 10;     // also in kiosk.py, kiosk/index.html, fake_esp32.py
+const uint32_t FIX_HOLD_MS = 3000;  // hold Failed this long (in manual mode) to turn the motors back on
 
 // ---------------- Doses ----------------
 struct Action { int compartment, quantity; };
@@ -87,12 +102,17 @@ QueueHandle_t doseQueue;    // MQTT task and serial -> loop()
 Dose cur;
 int curStep = -1;           // index into cur.actions of the open lid, -1 = idle
 
-// shortcut: RAM only, forgotten on restart; sprint 2 moves it to flash (Preferences).
+// Last 16 handled eventids, kept in flash so a re-sent command after a restart doesn't open a lid again.
 long seenIds[16];
 int seenCount = 0;
 
 Servo servos[NUM_COMPARTMENTS];
 int lidPos[NUM_COMPARTMENTS];
+
+// Manual mode: the lid mechanism failed, so no servo moves; the patient opens lids by hand.
+// Kept in flash, so a fault that resets the ESP32 doesn't quietly switch the motors back on.
+volatile bool manualMode = false;   // read by the MQTT task on reconnect
+Preferences prefs;
 
 esp_mqtt_client_handle_t mqtt = nullptr;
 // shortcut: pills/test/taken acts as a remote Taken press for testing; remove before the real product,
@@ -167,6 +187,26 @@ bool takenPressed() {
   return false;
 }
 
+// Failed button: a press switches to manual mode; in manual mode, holding it FIX_HOLD_MS
+// switches back. Only a press that starts in manual mode counts, so the press that entered
+// manual mode can't leave it again by being held.
+void enterManual();
+void leaveManual();
+void pollFailedButton() {
+  static int last = HIGH;
+  static uint32_t lastChange = 0, downAt = 0;
+  static bool holding = false;
+  int now = digitalRead(FAILED_BUTTON);
+  if (now != last && millis() - lastChange > 50) {
+    lastChange = millis();
+    last = now;
+    if (now == LOW && !manualMode) enterManual();
+    else if (now == LOW) { downAt = millis(); holding = true; }
+    else holding = false;
+  }
+  if (holding && millis() - downAt >= FIX_HOLD_MS) { holding = false; leaveManual(); }
+}
+
 // ---------------- Time ----------------
 bool timeValid() { return time(nullptr) > 1700000000; }  // NTP has synced
 
@@ -176,6 +216,55 @@ void isoNow(char *out, size_t len) {
   gmtime_r(&now, &t);
   strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &t);
 }
+
+// ---------------- RTC ----------------
+// The ESP32 forgets the time on every power cut; the RTC has a coin cell and keeps counting.
+// At boot we copy RTC -> ESP32 clock; whenever NTP syncs we copy ESP32 clock -> RTC (fixes drift).
+// The RTC stores each number as BCD: 0x59 means 59 (one hex digit per decimal digit).
+uint8_t bcdToDec(uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); }
+uint8_t decToBcd(uint8_t d) { return ((d / 10) << 4) | (d % 10); }
+
+// True if the RTC answered with a real time (not "never set" / dead battery).
+bool rtcToSystem() {
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0);                                  // start reading at register 0 (seconds)
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(RTC_ADDR, (uint8_t)7) != 7) return false;
+  uint8_t r[7];
+  for (int i = 0; i < 7; i++) r[i] = Wire.read();
+  struct tm t = {};
+  t.tm_sec = bcdToDec(r[0] & 0x7F);               // bit 7 = "clock halted" on a DS1307
+  t.tm_min = bcdToDec(r[1]);
+  t.tm_hour = bcdToDec(r[2] & 0x3F);              // we always write 24-hour mode
+  t.tm_mday = bcdToDec(r[4]);                     // r[3] = weekday, not needed
+  t.tm_mon = bcdToDec(r[5] & 0x1F) - 1;           // bit 7 = century flag on a DS3231
+  t.tm_year = bcdToDec(r[6]) + 100;               // RTC year 26 = 2026; tm_year counts from 1900
+  time_t now = mktime(&t);                        // UTC, like parseIso
+  if (now < 1700000000) return false;             // same test as timeValid()
+  struct timeval tv = {now, 0};
+  settimeofday(&tv, nullptr);
+  return true;
+}
+
+void systemToRtc() {
+  time_t now = time(nullptr);
+  struct tm t;
+  gmtime_r(&now, &t);
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0);                                  // start writing at register 0
+  Wire.write(decToBcd(t.tm_sec));                 // also clears the DS1307 "halted" bit
+  Wire.write(decToBcd(t.tm_min));
+  Wire.write(decToBcd(t.tm_hour));
+  Wire.write(decToBcd(t.tm_wday + 1));
+  Wire.write(decToBcd(t.tm_mday));
+  Wire.write(decToBcd(t.tm_mon + 1));
+  Wire.write(decToBcd(t.tm_year - 100));
+  if (Wire.endTransmission() == 0) LOG("rtc set from ntp");
+  else LOG("rtc write failed");
+}
+
+// NTP calls this from its own task (about once an hour); loop() does the I2C write.
+volatile bool ntpSynced = false;
+void onNtpSync(struct timeval *) { ntpSynced = true; }
 
 // "2026-11-10T08:00:00Z" -> epoch seconds (TZ is UTC, set by configTime). 0 if unparseable.
 time_t parseIso(const char *s) {
@@ -225,6 +314,18 @@ void publishSummary(const Dose &d, const char *reason) {
   LOG("pub pills/status %s", msg);
 }
 
+// Retained, so a restarted backend still sees the current state.
+// shortcut: like publishSummary, a "fixed" sent while offline >30 s is lost and the broker keeps
+// "problem"; upgrade by re-sending the state on reconnect once Martin's backend treats it as state.
+void publishProblem(const char *status) {
+  if (mqtt == nullptr) { LOG("no mqtt, problem %s not sent", status); return; }
+  char ts[25], msg[80];
+  isoNow(ts, sizeof(ts));
+  snprintf(msg, sizeof(msg), "{\"status\":\"%s\",\"timestamp\":\"%s\"}", status, ts);
+  esp_mqtt_client_enqueue(mqtt, "pills/system/status/problem", msg, 0, 1, 1, true);
+  LOG("pub pills/system/status/problem %s", msg);
+}
+
 // Runs in the MQTT task: validate and queue only, loop() moves the servos.
 void handleDispenseJson(const char *data, int len) {
   JsonDocument doc;
@@ -264,6 +365,7 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
     case MQTT_EVENT_CONNECTED:
       LOG("mqtt connected (session present: %d)", e->session_present);
       esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"online\":true}", 0, 1, 0);
+      if (manualMode) publishProblem("problem");   // also covers a press made before Wi-Fi was up
       esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
       esp_mqtt_client_subscribe(mqtt, "pills/test/taken", 0);  // QoS 0: no stale presses after a reconnect
       esp_mqtt_client_subscribe(mqtt, "pills/test/motion", 1);
@@ -317,31 +419,109 @@ void startMqtt() {
 bool alreadySeen(long id) {
   for (int i = 0; i < seenCount && i < 16; i++) if (seenIds[i] == id) return true;
   seenIds[seenCount++ % 16] = id;
+  prefs.putBytes("seen", seenIds, sizeof(seenIds));
+  prefs.putInt("seenCount", seenCount);
   return false;
 }
 
+// The running dose lives in flash too, so a power cut mid-dose can carry on after the restart.
+// Written once per dose start and once per Taken press: a few times a day, far below flash wear limits.
+void saveDose() {
+  prefs.putBytes("dose", &cur, sizeof(cur));
+  prefs.putInt("step", curStep);
+}
+
+void clearDose() { prefs.remove("dose"); }
+
+// Called at boot. True if a dose was running when the power went.
+bool restoreDose() {
+  // A size mismatch means the Dose struct changed in a firmware update: the bytes are garbage, drop them.
+  if (prefs.getBytesLength("dose") != sizeof(cur)) { clearDose(); return false; }
+  prefs.getBytes("dose", &cur, sizeof(cur));
+  curStep = prefs.getInt("step", -1);
+  if (curStep < 0 || curStep >= cur.count) { curStep = -1; clearDose(); return false; }
+  return true;
+}
+
 void showIdle() {
-  setColor(0, 0, 0);
-  showStatus("MedAlert", "Ready");
+  if (manualMode) {
+    setColor(40, 0, 0);    // dim red while the motors are off
+    showStatus("MedAlert", "Manual: lids off");
+  } else {
+    setColor(0, 0, 0);
+    showStatus("MedAlert", "Ready");
+  }
+}
+
+// What the patient sees while a lid waits for Taken.
+void showPrompt() {
+  Action a = cur.actions[curStep];
+  char l1[17];
+  snprintf(l1, sizeof(l1), "Box %c: %d pill%s", 'A' + a.compartment - 1, a.quantity,
+           a.quantity == 1 ? "" : "s");
+  showStatus(l1, manualMode ? "Open+press Taken" : "Then press Taken");
+  setColor(0, 0, 255);   // blue = waiting for the patient
 }
 
 void openCurrentLid() {
   Action a = cur.actions[curStep];
-  char l1[17], l2[17];
-  snprintf(l1, sizeof(l1), "Box %c: %d pill%s", 'A' + a.compartment - 1, a.quantity,
-           a.quantity == 1 ? "" : "s");
-  snprintf(l2, sizeof(l2), "Then press Taken");
-  showStatus(l1, l2);
-  setColor(0, 0, 255);   // blue = waiting for the patient
+  showPrompt();
   beep(150);
+  if (manualMode) return;   // the patient opens it by hand
   moveLid(a.compartment - 1, motion.open, false, motion.sweepMs);
   moveLid(a.compartment - 1, motion.rest, true, motion.returnMs);   // back quickly; the lid stays popped open
 }
 
 // Pull the string to shut the lid, then back to rest.
 void closeLid(int idx) {
+  if (manualMode) return;   // the patient closes it by hand
   moveLid(idx, motion.close, false, motion.sweepMs);
   moveLid(idx, motion.rest, true, motion.sweepMs);
+}
+
+// Send every servo to rest, one at a time (current spike). Position is unknown here
+// (boot, or lids moved by hand in manual mode), so no slow sweep.
+void homeServos() {
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) {
+    lidPos[i] = LID_REST;
+    if (SERVO_PINS[i] < 0) continue;
+    servos[i].write(LID_REST);
+    delay(SWEEP_MS);
+    servos[i].release();
+  }
+}
+
+// Back to what the patient was looking at: the waiting lid, or idle.
+void redraw() {
+  if (curStep >= 0) showPrompt();
+  else showIdle();
+}
+
+// Failed button: motors off for good (until fixed); a running dose carries on by hand.
+void enterManual() {
+  manualMode = true;
+  prefs.putBool("manual", true);
+  for (int i = 0; i < NUM_COMPARTMENTS; i++) if (SERVO_PINS[i] >= 0) servos[i].release();
+  LOG("failed button: manual mode, motors off");
+  publishProblem("problem");
+  setColor(255, 0, 0);   // red = problem
+  showStatus("Lid problem", "Open by hand");
+  beep(600);
+  delay(1500);
+  redraw();
+}
+
+// Failed button held in manual mode: the box was looked at, motors back on.
+void leaveManual() {
+  manualMode = false;
+  prefs.putBool("manual", false);
+  LOG("failed button held: motors on");
+  publishProblem("fixed");
+  setColor(0, 255, 0);
+  showStatus("Fixed", "Lids automatic");
+  beep(100); delay(100); beep(100);
+  homeServos();
+  redraw();
 }
 
 void startDose(const Dose &d) {
@@ -353,6 +533,7 @@ void startDose(const Dose &d) {
   }
   cur = d;
   curStep = 0;
+  saveDose();   // before the lid moves, so a power cut during the move is also covered
   openCurrentLid();
   if (cur.fromMqtt) publishStarted(cur.eventid);
   else { Serial.print("OK "); Serial.println(cur.eventid); }
@@ -360,7 +541,10 @@ void startDose(const Dose &d) {
 
 // Dose over: report once, back to idle.
 void finishDose(const char *reason) {
+  // shortcut: in the first seconds after boot mqtt is still nullptr, so a summary then is only logged
+  // and lost; upgrade by keeping the saved dose until the summary is enqueued.
   if (cur.fromMqtt) publishSummary(cur, reason);
+  clearDose();
   curStep = -1;
   bool allTaken = cur.taken[cur.count - 1];   // the last one is only taken if all before it were
   LOG("dose %ld %s", cur.eventid, allTaken ? "taken" : reason);
@@ -380,14 +564,16 @@ void finishDose(const char *reason) {
 void onTaken() {
   closeLid(cur.actions[curStep].compartment - 1);
   cur.taken[curStep] = true;
-  if (++curStep < cur.count) { openCurrentLid(); return; }
+  if (++curStep < cur.count) { saveDose(); openCurrentLid(); return; }
   finishDose(nullptr);
 }
 
 // Safe window ran out while a lid was open: close it, the rest counts as failed.
+// The check runs every loop, so a deadline that passed more than a minute ago means the box was
+// off (or had no clock) at that moment: that's a power problem, not the patient running out of time.
 void onTimeout() {
   closeLid(cur.actions[curStep].compartment - 1);
-  finishDose("timeout");
+  finishDose(time(nullptr) - cur.deadline > 60 ? "power" : "timeout");
 }
 
 // ---------------- Serial commands ----------------
@@ -479,23 +665,39 @@ void setup() {
   ledcSetup(CH_B, 5000, 8);   ledcAttachPin(B, CH_B);
   ledcSetup(CH_BUZ, 2000, 8); ledcAttachPin(BUZ, CH_BUZ);
   pinMode(TAKEN_BUTTON, INPUT);
+  pinMode(FAILED_BUTTON, INPUT);
 
-  // Send the rest position first, one servo at a time (current spike).
-  // Position is unknown at boot, so no slow sweep here.
+  prefs.begin("medalert", false);
+  manualMode = prefs.getBool("manual", false);
+  if (manualMode) LOG("manual mode from flash, motors stay off");
+  prefs.getBytes("seen", seenIds, sizeof(seenIds));   // leaves the array as is if nothing was saved
+  seenCount = prefs.getInt("seenCount", 0);
+
   for (int i = 0; i < NUM_COMPARTMENTS; i++) {
-    lidPos[i] = LID_REST;
     if (SERVO_PINS[i] < 0) continue;
     servos[i].attach(SERVO_PINS[i], 500, 2400);
-    servos[i].write(LID_REST);
-    delay(SWEEP_MS);
-    servos[i].release();
+    servos[i].release();   // no pulses until homed (and never in manual mode)
   }
+  if (!manualMode) homeServos();
+
+  Wire.begin(RTC_SDA, RTC_SCL);
+  if (rtcToSystem()) LOG("time from rtc");
+  else LOG("rtc missing or not set, waiting for ntp");
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);       // reconnects by itself
+  sntp_set_time_sync_notification_cb(onNtpSync);
   configTime(0, 0, "pool.ntp.org");           // UTC; syncs once Wi-Fi is up
 
-  showIdle();
+  // Resume: no servo move, the lid most likely popped open before the power went.
+  // The usual deadline check in loop() ends it once the clock is known.
+  if (restoreDose()) {
+    LOG("resumed dose %ld at step %d after a restart", cur.eventid, curStep);
+    showPrompt();
+    beep(150);
+  } else {
+    showIdle();
+  }
   Serial.println("READY");
 }
 
@@ -509,6 +711,8 @@ void loop() {
 
   Dose d;
   if (curStep < 0 && xQueueReceive(doseQueue, &d, 0) == pdTRUE) startDose(d);
+  if (ntpSynced) { ntpSynced = false; systemToRtc(); }
+  pollFailedButton();
   bool pressed = takenPressed();      // read every loop so a button held while idle does not count
   if (motionPending) {
     motion = newMotion;
