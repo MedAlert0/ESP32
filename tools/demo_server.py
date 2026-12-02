@@ -132,9 +132,9 @@ def parse_actions(body):
     return sorted(actions, key=lambda a: a["compartment"])
 
 
-def start_dose(actions):
+def start_dose(actions, who):
     d = {"eventid": int(time.time()), "actions": actions, "status": "sent", "at": time.time()}
-    msg = {"eventid": d["eventid"], "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    msg = {"deviceName": who, "eventid": d["eventid"], "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
            "safeTimeframeMinutes": 30, "actions": actions}
     client.publish("pills/intake", json.dumps(msg), qos=1)
     state["dose"] = d
@@ -243,7 +243,7 @@ class Phone(Handler):
                 return self.json(409, {"error": "The demo is paused"})
             if busy():
                 return self.json(409, {"error": "Someone else's dose is running, wait for Taken"})
-            start_dose(actions)
+            start_dose(actions, phones.get(s, {}).get("name", "phone"))
             return self.json(200, public_state())
 
 
@@ -298,7 +298,7 @@ class Presenter(Handler):
                 state["qr"] = "demo" if state["qr"] == "expo" else "expo"
                 log(f"presenter: QR now opens the {'Expo app' if state['qr'] == 'expo' else 'demo page'}")
             elif self.path == "/api/taken":
-                client.publish("pills/test/taken", "1", qos=0)
+                client.publish("pills/test/taken", json.dumps({"deviceName": "laptop"}), qos=0)
                 log("presenter: Taken")
             elif self.path == "/api/reset":
                 state["dose"] = None

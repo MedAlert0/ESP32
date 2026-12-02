@@ -1,26 +1,29 @@
 // MedAlert pill box - ESP32 firmware
 //
-// At dose time the server publishes pills/intake. The box opens the lid of each
-// compartment in turn, shows how many pills to take, and waits for the Taken button.
-// On pills/status it sends "started" once when the dose starts, then ONE summary when
-// the dose ends (all taken, timed out, or too late).
+// At dose time the server publishes pills/intake. The box blinks and buzzes until the patient
+// presses Taken, then opens the lid of each compartment in turn, shows how many pills to take,
+// and waits for Taken again. On pills/status it sends "started" once when that first press
+// stops the alarm, then ONE summary when the dose ends (all taken, timed out, or too late).
 //
 // MQTT (contract: mqtt-spec.md from Martin; read "Raspberry Pi" as this ESP32)
 //   sub pills/intake         {"eventid":101,"timestamp":"...Z","safeTimeframeMinutes":30,
 //                             "actions":[{"compartment":3,"quantity":2}]}   compartment 1-6 = A-F
-//   pub pills/status         {"eventid":101,"status":"started","timestamp":"...Z"}   dose started
+//   pub pills/status         {"eventid":101,"status":"started","timestamp":"...Z"}   patient pressed Taken to stop the alarm
 //                            {"eventid":101,"status":"taken"|"partial"|"failed","timestamp":"...Z",
 //                             "results":[{"compartment":3,"quantity":2,"status":"taken"},
 //                                        {"compartment":5,"quantity":1,"status":"failed","reason":"timeout"}]}
 //                            reason: "timeout" = safe window ran out while the lid waited,
 //                                    "late"    = command arrived after the window, no lid opened
 //                                    "power"   = the box was off when the window ran out (new, agree with Martin)
+//   every message we publish also carries "deviceName":"esp"
 //   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
-//   pub pills/system/status/problem   retained, QoS 1 (our proposal, agree with Martin)
+//   pub pills/system/status  (same topic) retained, QoS 1 (our proposal, agree with Martin)
 //                            {"status":"problem","timestamp":"...Z"}  Failed button pressed: motors off,
 //                                    lids are opened by hand, reminders/LCD/buzzer/Taken keep working.
 //                                    Sent again on every reconnect while the problem lasts.
 //                            {"status":"fixed","timestamp":"...Z"}    Failed button held 3 s: motors back on
+//   sub pills/open           {"deviceName":"Backend","compartments":[1,3,5]}  opens those lids (QoS 0)
+//   sub pills/close          same payload, closes them. Both ignored during a dose or in manual mode.
 //   sub pills/test/taken    any payload = a Taken press (test only, not in the contract)
 //   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
 //                            (test only, back to the LID_* / *_MS defaults on restart)
@@ -101,6 +104,7 @@ struct Dose {
 QueueHandle_t doseQueue;    // MQTT task and serial -> loop()
 Dose cur;
 int curStep = -1;           // index into cur.actions of the open lid, -1 = idle
+bool ringing = false;       // dose received, alarm on, no lid opened yet (MQTT doses only)
 
 // Last 16 handled eventids, kept in flash so a re-sent command after a restart doesn't open a lid again.
 long seenIds[16];
@@ -115,6 +119,8 @@ volatile bool manualMode = false;   // read by the MQTT task on reconnect
 Preferences prefs;
 
 esp_mqtt_client_handle_t mqtt = nullptr;
+// Every message we publish says who sent it (team convention: esp, laptop, the phone's name, ...).
+#define DEVICE_NAME "esp"
 // shortcut: pills/test/taken acts as a remote Taken press for testing; remove before the real product,
 // or anyone with the broker login could mark a dose as taken.
 volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
@@ -123,6 +129,8 @@ struct Motion { int open, rest, close, sweepMs, returnMs, settleMs; };
 Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS};
 Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
 volatile bool motionPending = false;
+// pills/open / pills/close: bit i = compartment i+1. Set by the MQTT task, cleared by loop() after the moves.
+volatile uint8_t lidOpenReq = 0, lidCloseReq = 0;
 
 // Same limits as demo_server.py. rest < open keeps the open turn going the right way; close can be on
 // either side of rest (whichever way the string needs pulling).
@@ -277,12 +285,12 @@ time_t parseIso(const char *s) {
 }
 
 // ---------------- MQTT ----------------
-// Once per dose, when the first lid opens (not per compartment).
+// Once per dose, when the patient stops the alarm and the first lid opens (not per compartment).
 void publishStarted(long eventid) {
   if (mqtt == nullptr) { LOG("no mqtt, started for %ld not sent", eventid); return; }
-  char ts[25], msg[96];
+  char ts[25], msg[128];
   isoNow(ts, sizeof(ts));
-  snprintf(msg, sizeof(msg), "{\"eventid\":%ld,\"status\":\"started\",\"timestamp\":\"%s\"}", eventid, ts);
+  snprintf(msg, sizeof(msg), "{\"deviceName\":\"" DEVICE_NAME "\",\"eventid\":%ld,\"status\":\"started\",\"timestamp\":\"%s\"}", eventid, ts);
   esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
   LOG("pub pills/status %s", msg);
 }
@@ -297,6 +305,7 @@ void publishSummary(const Dose &d, const char *reason) {
   char ts[25], msg[512];
   isoNow(ts, sizeof(ts));
   JsonDocument doc;
+  doc["deviceName"] = DEVICE_NAME;
   doc["eventid"] = d.eventid;
   doc["status"] = overall;
   doc["timestamp"] = ts;
@@ -319,11 +328,11 @@ void publishSummary(const Dose &d, const char *reason) {
 // "problem"; upgrade by re-sending the state on reconnect once Martin's backend treats it as state.
 void publishProblem(const char *status) {
   if (mqtt == nullptr) { LOG("no mqtt, problem %s not sent", status); return; }
-  char ts[25], msg[80];
+  char ts[25], msg[112];
   isoNow(ts, sizeof(ts));
-  snprintf(msg, sizeof(msg), "{\"status\":\"%s\",\"timestamp\":\"%s\"}", status, ts);
-  esp_mqtt_client_enqueue(mqtt, "pills/system/status/problem", msg, 0, 1, 1, true);
-  LOG("pub pills/system/status/problem %s", msg);
+  snprintf(msg, sizeof(msg), "{\"deviceName\":\"" DEVICE_NAME "\",\"status\":\"%s\",\"timestamp\":\"%s\"}", status, ts);
+  esp_mqtt_client_enqueue(mqtt, "pills/system/status", msg, 0, 1, 1, true);
+  LOG("pub pills/system/status %s", msg);
 }
 
 // Runs in the MQTT task: validate and queue only, loop() moves the servos.
@@ -359,16 +368,41 @@ void handleDispenseJson(const char *data, int len) {
   if (xQueueSend(doseQueue, &d, 0) != pdTRUE) LOG("dispense %ld: queue full", d.eventid);
 }
 
+// {"deviceName":"Backend","compartments":[1,3,5]} -> bitmask, 0 if anything is wrong.
+uint8_t parseCompartments(const char *data, int len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, data, len)) return 0;
+  JsonArray comps = doc["compartments"];
+  if (comps.isNull() || comps.size() < 1) return 0;
+  uint8_t mask = 0;
+  for (JsonVariant v : comps) {
+    int c = v | 0;
+    if (c < 1 || c > NUM_COMPARTMENTS || SERVO_PINS[c - 1] < 0) return 0;
+    mask |= 1 << (c - 1);
+  }
+  return mask;
+}
+
+// Runs in the MQTT task; refused while the previous request is still being moved.
+void handleLidRequest(volatile uint8_t &req, const char *name, const char *data, int len) {
+  uint8_t mask = parseCompartments(data, len);
+  if (mask == 0) LOG("%s: bad payload", name);
+  else if (req != 0) LOG("%s: busy, refused", name);
+  else req = mask;
+}
+
 void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
   esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
   switch ((esp_mqtt_event_id_t)id) {
     case MQTT_EVENT_CONNECTED:
       LOG("mqtt connected (session present: %d)", e->session_present);
-      esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"online\":true}", 0, 1, 0);
+      esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"deviceName\":\"" DEVICE_NAME "\",\"online\":true}", 0, 1, 0);
       if (manualMode) publishProblem("problem");   // also covers a press made before Wi-Fi was up
       esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
       esp_mqtt_client_subscribe(mqtt, "pills/test/taken", 0);  // QoS 0: no stale presses after a reconnect
       esp_mqtt_client_subscribe(mqtt, "pills/test/motion", 1);
+      esp_mqtt_client_subscribe(mqtt, "pills/open", 0);    // QoS 0: no stale opens after a reconnect
+      esp_mqtt_client_subscribe(mqtt, "pills/close", 0);
       break;
     case MQTT_EVENT_DISCONNECTED:
       LOG("mqtt disconnected");
@@ -377,6 +411,10 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
       if (e->topic_len == 12 && strncmp(e->topic, "pills/intake", 12) == 0) {
         if (e->data_len != e->total_data_len) LOG("dispense: message too big, dropped");
         else handleDispenseJson(e->data, e->data_len);
+      } else if (e->topic_len == 10 && strncmp(e->topic, "pills/open", 10) == 0) {
+        handleLidRequest(lidOpenReq, "open", e->data, e->data_len);
+      } else if (e->topic_len == 11 && strncmp(e->topic, "pills/close", 11) == 0) {
+        handleLidRequest(lidCloseReq, "close", e->data, e->data_len);
       } else if (e->topic_len == 16 && strncmp(e->topic, "pills/test/taken", 16) == 0) {
         remoteTaken = true;
       } else if (e->topic_len == 17 && strncmp(e->topic, "pills/test/motion", 17) == 0) {
@@ -408,7 +446,7 @@ void startMqtt() {
   cfg.disable_clean_session = 1;          // broker keeps commands sent while we're offline
   cfg.keepalive = 30;
   cfg.lwt_topic = "pills/system/status";
-  cfg.lwt_msg = "{\"online\":false}";
+  cfg.lwt_msg = "{\"deviceName\":\"" DEVICE_NAME "\",\"online\":false}";
   cfg.lwt_qos = 1;
   mqtt = esp_mqtt_client_init(&cfg);
   esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
@@ -429,6 +467,7 @@ bool alreadySeen(long id) {
 void saveDose() {
   prefs.putBytes("dose", &cur, sizeof(cur));
   prefs.putInt("step", curStep);
+  prefs.putBool("ringing", ringing);
 }
 
 void clearDose() { prefs.remove("dose"); }
@@ -440,6 +479,7 @@ bool restoreDose() {
   prefs.getBytes("dose", &cur, sizeof(cur));
   curStep = prefs.getInt("step", -1);
   if (curStep < 0 || curStep >= cur.count) { curStep = -1; clearDose(); return false; }
+  ringing = prefs.getBool("ringing", false);
   return true;
 }
 
@@ -461,6 +501,24 @@ void showPrompt() {
            a.quantity == 1 ? "" : "s");
   showStatus(l1, manualMode ? "Open+press Taken" : "Then press Taken");
   setColor(0, 0, 255);   // blue = waiting for the patient
+}
+
+// While ringing: the LCD says what to do, ringTick() blinks the LED and buzzer.
+void showRinging() { showStatus("Time for pills", "Press Taken"); }
+
+// Called every loop while ringing; no delay(), so buttons, MQTT and the deadline keep working.
+void ringTick() {
+  static bool was = false;
+  bool on = (millis() / 500) % 2;   // 0.5 s on, 0.5 s off
+  if (on == was) return;
+  was = on;
+  setColor(0, 0, on ? 255 : 0);    // blinking blue = waiting for the patient
+  ledcWriteTone(CH_BUZ, on ? 2000 : 0);
+}
+
+void stopRinging() {
+  ringing = false;
+  ledcWriteTone(CH_BUZ, 0);
 }
 
 void openCurrentLid() {
@@ -493,7 +551,8 @@ void homeServos() {
 
 // Back to what the patient was looking at: the waiting lid, or idle.
 void redraw() {
-  if (curStep >= 0) showPrompt();
+  if (ringing) showRinging();
+  else if (curStep >= 0) showPrompt();
   else showIdle();
 }
 
@@ -533,10 +592,20 @@ void startDose(const Dose &d) {
   }
   cur = d;
   curStep = 0;
+  // Serial test doses skip the alarm: the PC expects OK as soon as the lid opens.
+  ringing = d.fromMqtt;
   saveDose();   // before the lid moves, so a power cut during the move is also covered
+  if (ringing) { LOG("dose %ld: ringing until Taken", cur.eventid); showRinging(); return; }
   openCurrentLid();
-  if (cur.fromMqtt) publishStarted(cur.eventid);
-  else { Serial.print("OK "); Serial.println(cur.eventid); }
+  Serial.print("OK "); Serial.println(cur.eventid);
+}
+
+// First Taken press of an MQTT dose: alarm off, first lid opens, backend hears "started".
+void onAcknowledged() {
+  stopRinging();
+  saveDose();
+  openCurrentLid();
+  publishStarted(cur.eventid);
 }
 
 // Dose over: report once, back to idle.
@@ -571,8 +640,10 @@ void onTaken() {
 // Safe window ran out while a lid was open: close it, the rest counts as failed.
 // The check runs every loop, so a deadline that passed more than a minute ago means the box was
 // off (or had no clock) at that moment: that's a power problem, not the patient running out of time.
+// Still ringing = no lid was opened, so there is nothing to close.
 void onTimeout() {
-  closeLid(cur.actions[curStep].compartment - 1);
+  if (ringing) stopRinging();
+  else closeLid(cur.actions[curStep].compartment - 1);
   finishDose(time(nullptr) - cur.deadline > 60 ? "power" : "timeout");
 }
 
@@ -692,9 +763,9 @@ void setup() {
   // Resume: no servo move, the lid most likely popped open before the power went.
   // The usual deadline check in loop() ends it once the clock is known.
   if (restoreDose()) {
-    LOG("resumed dose %ld at step %d after a restart", cur.eventid, curStep);
-    showPrompt();
-    beep(150);
+    LOG("resumed dose %ld at step %d after a restart%s", cur.eventid, curStep, ringing ? " (ringing)" : "");
+    if (ringing) showRinging();   // loop() starts the blinking again
+    else { showPrompt(); beep(150); }
   } else {
     showIdle();
   }
@@ -720,8 +791,23 @@ void loop() {
     LOG("motion now open %d rest %d close %d, sweep %d return %d settle %d ms", motion.open, motion.rest,
         motion.close, motion.sweepMs, motion.returnMs, motion.settleMs);
   }
+  if (lidOpenReq || lidCloseReq) {
+    // Not during a dose (it owns its lid) and not in manual mode (motors off).
+    if (curStep >= 0 || manualMode) LOG("open/close refused (%s)", manualMode ? "manual mode" : "dose active");
+    else for (int i = 0; i < NUM_COMPARTMENTS; i++) {   // one servo at a time
+      if (lidOpenReq & (1 << i)) {
+        LOG("open lid %c", 'A' + i);
+        moveLid(i, motion.open, false, motion.sweepMs);
+        moveLid(i, motion.rest, true, motion.returnMs);
+      }
+      if (lidCloseReq & (1 << i)) { LOG("close lid %c", 'A' + i); closeLid(i); }
+    }
+    lidOpenReq = 0;
+    lidCloseReq = 0;
+  }
   if (remoteTaken) { remoteTaken = false; pressed = true; LOG("remote taken (pills/test/taken)"); }
   if (pressed) LOG("taken button pressed (%s)", curStep >= 0 ? "dose active" : "idle, ignored");
-  if (curStep >= 0 && pressed) onTaken();
+  if (curStep >= 0 && pressed) { if (ringing) onAcknowledged(); else onTaken(); }
   else if (curStep >= 0 && cur.deadline > 0 && timeValid() && time(nullptr) > cur.deadline) onTimeout();
+  else if (ringing) ringTick();
 }

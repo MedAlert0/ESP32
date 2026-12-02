@@ -87,6 +87,7 @@ assert st == 200 and len(ds.client.sent) == 1
 topic, payload = ds.client.sent[0]
 msg = json.loads(payload)
 assert topic == "pills/intake" and [a["compartment"] for a in msg["actions"]] == [1, 3]
+assert msg["deviceName"].startswith("Phone ")   # the phone that asked, e.g. "Phone 1 · Windows"
 assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 409
 
 

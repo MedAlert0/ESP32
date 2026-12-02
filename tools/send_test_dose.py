@@ -33,6 +33,7 @@ client, host = connect("test", on_connect, on_message)
 
 def send(actions):
     dose = {
+        "deviceName": "laptop",
         "eventid": int(time.time()),  # unique number; the box ignores an eventid it has seen
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "safeTimeframeMinutes": 30,
@@ -77,7 +78,7 @@ def send_checked():
 
 tk.Button(row, text="Send test dose", command=send_checked).pack(side="left", padx=(6, 0))
 tk.Button(row, text="Taken", bg="#c8f0c8",
-          command=lambda: (client.publish("pills/test/taken", "1", qos=0), log("-> pills/test/taken"))
+          command=lambda: (client.publish("pills/test/taken", json.dumps({"deviceName": "laptop"}), qos=0), log("-> pills/test/taken"))
           ).pack(side="left", padx=(8, 0))
 tk.Button(row, text="Clear log", command=lambda: out.delete("1.0", "end")).pack(side="left", padx=(8, 0))
 out = tk.Text(root, width=110, height=18, font=("Consolas", 9))
