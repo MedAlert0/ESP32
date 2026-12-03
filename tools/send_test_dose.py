@@ -1,7 +1,7 @@
 """Send a test dose to the pill box over MQTT, with a button.
 
-Publishes pills/intake like the server does and shows what the box answers on
-pills/status and pills/system/status. "Taken" publishes pills/test/taken, which the
+Publishes command/dose like the server does and shows what the box answers on
+event/status and state/# (see the Backend's docs/mqtt-spec.md). "Taken" publishes dev/taken, which the
 firmware treats as a press of the physical Taken button (test hook). Broker login and CA come from the firmware's
 include/secrets.h and include/ca_cert.h, so no password lives in this file.
 
@@ -12,16 +12,18 @@ import json
 import queue
 import time
 import tkinter as tk
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from broker import connect
+from broker import connect, prefix
+
+P = prefix()  # medalert/<BOX_ID>/
 
 events = queue.Queue()  # MQTT thread -> Tk thread
 
 
 def on_connect(client, userdata, flags, reason, props):
     events.put(f"connected ({reason})")
-    client.subscribe([("pills/status", 1), ("pills/system/status", 1)])
+    client.subscribe([(P + "event/status", 1), (P + "state/#", 1)])
 
 
 def on_message(client, userdata, msg):
@@ -32,15 +34,17 @@ client, host = connect("test", on_connect, on_message)
 
 
 def send(actions):
+    now = datetime.now(timezone.utc)
+    iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
     dose = {
-        "deviceName": "laptop",
-        "eventid": int(time.time()),  # unique number; the box ignores an eventid it has seen
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "safeTimeframeMinutes": 30,
+        "eventId": int(time.time()),  # unique number; the box ignores an eventId it has seen
+        "scheduledAt": iso(now),
+        "deadlineAt": iso(now + timedelta(minutes=30)),
         "actions": actions,
+        "sentAt": iso(now),
     }
-    client.publish("pills/intake", json.dumps(dose), qos=1)
-    log(f"-> pills/intake  {json.dumps(dose)}")
+    client.publish(P + "command/dose", json.dumps(dose), qos=1)
+    log(f"-> {P}command/dose  {json.dumps(dose)}")
 
 
 def log(line):
@@ -78,7 +82,7 @@ def send_checked():
 
 tk.Button(row, text="Send test dose", command=send_checked).pack(side="left", padx=(6, 0))
 tk.Button(row, text="Taken", bg="#c8f0c8",
-          command=lambda: (client.publish("pills/test/taken", json.dumps({"deviceName": "laptop"}), qos=0), log("-> pills/test/taken"))
+          command=lambda: (client.publish(P + "dev/taken", "{}", qos=0), log(f"-> {P}dev/taken"))
           ).pack(side="left", padx=(8, 0))
 tk.Button(row, text="Clear log", command=lambda: out.delete("1.0", "end")).pack(side="left", padx=(8, 0))
 out = tk.Text(root, width=110, height=18, font=("Consolas", 9))

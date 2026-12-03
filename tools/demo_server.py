@@ -3,11 +3,12 @@
 Only people in the room get in: the QR code on the presenter page holds a code that
 changes every 30 s and is accepted for one more window. Scanning gives that phone a
 short session (2 minutes, changeable on the presenter page). The broker login stays on this laptop; phones only talk to this
-server, which checks every request and runs one dose at a time.
+server, which checks every request and opens one set of lids at a time (command/lids, so the box doesn't beep),
+then closes them again after LIDS_OPEN_S.
 
     python tools/demo_server.py
     phone page      :8000  (put online by a Cloudflare quick tunnel, see below)
-    presenter page  http://localhost:8001  (this laptop only: QR code, on/off, Taken, log)
+    presenter page  http://localhost:8001  (this laptop only: QR code, on/off, close lids, log)
 
 If cloudflared.exe is on PATH or next to this file, it is started automatically and its
 https://....trycloudflare.com address goes into the QR code. Without it the QR code
@@ -32,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from broker import connect
+from broker import connect, prefix
 
 HERE = Path(__file__).resolve().parent
 PHONE_PORT, PRESENTER_PORT = 8000, 8001
@@ -43,15 +44,14 @@ SESSION_S = 2 * 60             # default; a phone must rescan after this
 MOTION = {"open": 172, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200}  # tuned on the real box; same as main.cpp
 MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180),
                  "sweep_ms": (50, 3000), "return_ms": (50, 3000), "settle_ms": (0, 1000)}
-DOSE_TIMEOUT_S = 180           # free the box if nobody presses Taken
-FINAL = ("taken", "partial", "failed")   # the box sends one summary when the dose ends
+LIDS_OPEN_S = 10               # lids close by themselves after this, then the next phone can go
 
 lock = threading.Lock()
 sessions = {}                  # cookie value -> expiry time
 phones = {}                    # cookie value -> {"id", "name", "tuner"}; the presenter only ever sees the id
 TUNER_S = 2 * 60 * 60          # a phone allowed to tune keeps its session this long, so the right doesn't vanish
 next_phone = [1]
-state = {"enabled": True, "public_url": None, "dose": None, "log": [],
+state = {"enabled": True, "public_url": None, "expo_url": None, "lids": None, "log": [],
          "session_s": SESSION_S, "motion": dict(MOTION),
          "qr": "demo"}                          # "expo" = QR opens the MobileApp (web version) in the phone's browser instead
 EXPO_PORT = 8090               # `npm run demo` in the MobileApp repo; not 8081, Expo Go grabs links on that port
@@ -72,28 +72,17 @@ def log(line):
 
 
 def busy():
-    d = state["dose"]
-    return bool(d) and d["status"] == "sent" and time.time() - d["at"] < DOSE_TIMEOUT_S
+    lids = state["lids"]
+    return bool(lids) and not lids["closed"]
 
 
 def on_connect(c, *_):
     with lock:
         log("broker connected")
-    c.subscribe("pills/status", 1)
 
 
-def on_message(c, userdata, msg):
-    try:
-        m = json.loads(msg.payload)
-    except ValueError:
-        return
-    with lock:
-        d = state["dose"]
-        s = m.get("status")
-        # QoS 1 can repeat a message: only the first summary counts.
-        if d and m.get("eventid") == d["eventid"] and s in FINAL and d["status"] == "sent":
-            d["status"] = s
-            log(f"box: {s} (event {d['eventid']})")
+def on_message(*_):
+    pass   # the box doesn't report lid moves, so there is nothing to listen to
 
 
 def set_motion(raw, who):
@@ -106,7 +95,7 @@ def set_motion(raw, who):
     if bad or not m["rest"] < m["open"]:
         return f"out of range: {', '.join(bad) or 'rest must be below open'}"
     state["motion"] = m
-    client.publish("pills/test/motion", " ".join(str(m[k]) for k in MOTION), qos=1)
+    client.publish(prefix() + "dev/motion", " ".join(str(m[k]) for k in MOTION), qos=1)
     log(f"{who}: motion {' '.join(f'{k}={v}' for k, v in m.items())}")
     return None
 
@@ -118,34 +107,53 @@ def device(ua):
     return "phone"
 
 
-def parse_actions(body):
-    """Returns a clean action list, or None if the request is not a valid dose."""
+def parse_compartments(body):
+    """Returns a sorted list of compartments 1-6 (no duplicates), or None if the request is not valid."""
     try:
-        actions = [{"compartment": int(a["compartment"]), "quantity": int(a["quantity"])} for a in body["actions"]]
+        comps = [int(c) for c in body["compartments"]]
     except (KeyError, TypeError, ValueError):
         return None
-    comps = [a["compartment"] for a in actions]
-    if not 1 <= len(actions) <= 6 or len(set(comps)) != len(comps):
+    if not 1 <= len(comps) <= 6 or len(set(comps)) != len(comps) or not all(1 <= c <= 6 for c in comps):
         return None
-    if not all(1 <= a["compartment"] <= 6 and 1 <= a["quantity"] <= 10 for a in actions):
-        return None
-    return sorted(actions, key=lambda a: a["compartment"])
+    return sorted(comps)
 
 
-def start_dose(actions, who):
-    d = {"eventid": int(time.time()), "actions": actions, "status": "sent", "at": time.time()}
-    msg = {"deviceName": who, "eventid": d["eventid"], "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "safeTimeframeMinutes": 30, "actions": actions}
-    client.publish("pills/intake", json.dumps(msg), qos=1)
-    state["dose"] = d
-    letters = "+".join("ABCDEF"[a["compartment"] - 1] for a in actions)
-    log(f"dose {d['eventid']}: {letters}")
+def letters(comps):
+    return "+".join("ABCDEF"[c - 1] for c in comps)
+
+
+def publish_lids(action, comps):
+    sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client.publish(prefix() + "command/lids", json.dumps({"action": action, "compartments": comps, "sentAt": sent_at}), qos=1)
+
+
+def open_lids(comps, who):
+    """Same message as the backend's command/lids (mqtt-spec.md). Call with lock held."""
+    lids = {"compartments": comps, "closed": False}
+    publish_lids("open", comps)
+    state["lids"] = lids
+    log(f"{who}: open {letters(comps)}")
+    threading.Timer(LIDS_OPEN_S, auto_close, args=(lids,)).start()
+
+
+def close_lids(lids, who):
+    """Closes these lids once; closing them again does nothing. Call with lock held."""
+    if lids["closed"]:
+        return
+    lids["closed"] = True
+    publish_lids("close", lids["compartments"])
+    log(f"{who}: close {letters(lids['compartments'])}")
+
+
+def auto_close(lids):
+    with lock:
+        close_lids(lids, "demo")
 
 
 def public_state():
-    d = state["dose"]
+    lids = state["lids"]
     return {"enabled": state["enabled"], "busy": busy(),
-            "dose": d and {"actions": d["actions"], "status": d["status"] if busy() or d["status"] != "sent" else "timeout"}}
+            "lids": lids and {"compartments": lids["compartments"], "open": not lids["closed"]}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -222,7 +230,7 @@ class Phone(Handler):
         self.reply(404, b"not found")
 
     def do_POST(self):
-        if self.path not in ("/api/dose", "/api/motion"):
+        if self.path not in ("/api/open", "/api/motion"):
             return self.reply(404, b"not found")
         s = self.has_session()
         if not s:
@@ -235,15 +243,15 @@ class Phone(Handler):
                     return self.json(403, {"error": "The presenter hasn't allowed this phone to tune"})
                 err = set_motion((body or {}).get("motion"), p["name"])
                 return self.json(400, {"error": err}) if err else self.json(200, {"motion": state["motion"]})
-        actions = parse_actions(body) if body is not None else None
-        if actions is None:
-            return self.json(400, {"error": "Pick 1 to 6 boxes with 1 to 10 pills"})
+        comps = parse_compartments(body) if body is not None else None
+        if comps is None:
+            return self.json(400, {"error": "Pick 1 to 6 boxes"})
         with lock:
             if not state["enabled"]:
                 return self.json(409, {"error": "The demo is paused"})
             if busy():
-                return self.json(409, {"error": "Someone else's dose is running, wait for Taken"})
-            start_dose(actions, phones.get(s, {}).get("name", "phone"))
+                return self.json(409, {"error": f"Boxes are open, they close within {LIDS_OPEN_S} s"})
+            open_lids(comps, phones.get(s, {}).get("name", "phone"))
             return self.json(200, public_state())
 
 
@@ -257,7 +265,7 @@ class Presenter(Handler):
                 w = int(time.time() // WINDOW_S)
                 url = f"{state['public_url']}/?c={code(w)}" if state["public_url"] else None
                 if state["qr"] == "expo":
-                    url = f"http://{lan_ip()}:{EXPO_PORT}"   # shortcut: same Wi-Fi only; use `expo start --tunnel` + its URL to go wider
+                    url = state["expo_url"]   # None until its tunnel answers, so the QR stays hidden till then
                 return self.json(200, {**public_state(), "url": url, "public_url": state["public_url"],
                                        "next_code_in": round(WINDOW_S - time.time() % WINDOW_S),
                                        "sessions": len(sessions), "log": state["log"][-40:],
@@ -297,16 +305,13 @@ class Presenter(Handler):
             elif self.path == "/api/qr":
                 state["qr"] = "demo" if state["qr"] == "expo" else "expo"
                 log(f"presenter: QR now opens the {'Expo app' if state['qr'] == 'expo' else 'demo page'}")
-            elif self.path == "/api/taken":
-                client.publish("pills/test/taken", json.dumps({"deviceName": "laptop"}), qos=0)
-                log("presenter: Taken")
-            elif self.path == "/api/reset":
-                state["dose"] = None
-                log("presenter: box marked free")
+            elif self.path == "/api/close":
+                if state["lids"]:
+                    close_lids(state["lids"], "presenter")
             elif self.path == "/api/tunnel":
                 # quick tunnels drop now and then (network change, Cloudflare side); this swaps in a fresh one
-                state["public_url"] = None   # hides the QR until the new link is up
-                threading.Thread(target=start_tunnel, daemon=True).start()
+                state["public_url"] = state["expo_url"] = None   # hides the QR until the new links are up
+                start_tunnels()
                 log("presenter: getting a new public link")
             elif self.path == "/api/kick":
                 sessions.clear()
@@ -323,33 +328,39 @@ def lan_ip():
         return s.getsockname()[0]
 
 
-tunnel = [None]  # the running cloudflared, so a new link can replace it
+tunnel = {}  # state key -> the running cloudflared, so a new link can replace it
 
 
-def start_tunnel():
+def start_tunnel(key="public_url", port=PHONE_PORT):
+    """One quick tunnel per page: "public_url" = the demo phone page, "expo_url" = the MobileApp web version."""
     # PATH first; then next to this file; then winget's install folder (shells opened before the install miss it on PATH)
     spots = [HERE / "cloudflared.exe", Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")]
     exe = shutil.which("cloudflared") or next((str(x) for x in spots if x.exists()), None)
     if not exe:
         with lock:
-            state["public_url"] = f"http://{lan_ip()}:{PHONE_PORT}"
-            log(f"no cloudflared: QR points at {state['public_url']} (same Wi-Fi only)")
+            state[key] = f"http://{lan_ip()}:{port}"
+            log(f"no cloudflared: {key} is {state[key]} (same Wi-Fi only)")
         return
-    if tunnel[0]:
-        tunnel[0].terminate()
-    p = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://localhost:{PHONE_PORT}"],
+    if tunnel.get(key):
+        tunnel[key].terminate()
+    p = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://localhost:{port}"],
                          stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
-    tunnel[0] = p
+    tunnel[key] = p
     atexit.register(p.terminate)
     found = False
     for line in p.stderr:  # keep reading so the pipe never fills up
         m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
         if m and not found:
             found = True
-            threading.Thread(target=publish_when_live, args=(m.group(0), p), daemon=True).start()
+            threading.Thread(target=publish_when_live, args=(m.group(0), p, key), daemon=True).start()
 
 
-def publish_when_live(url, p):
+def start_tunnels():
+    threading.Thread(target=start_tunnel, daemon=True).start()
+    threading.Thread(target=start_tunnel, args=("expo_url", EXPO_PORT), daemon=True).start()
+
+
+def publish_when_live(url, p, key):
     # cloudflared prints the link before its name exists in DNS; a phone (or this laptop) that looks it up
     # too early remembers "no such host" for minutes. Ask Cloudflare's DNS directly until it answers.
     q = urllib.request.Request(f"https://cloudflare-dns.com/dns-query?name={urlparse(url).hostname}&type=A",
@@ -363,9 +374,9 @@ def publish_when_live(url, p):
             pass
         time.sleep(1)
     with lock:
-        if tunnel[0] is p and not state["public_url"]:   # a replaced tunnel never sets its old link
-            state["public_url"] = url
-            log(f"online at {url}")
+        if tunnel.get(key) is p and not state[key]:   # a replaced tunnel never sets its old link
+            state[key] = url
+            log(f"{'app' if key == 'expo_url' else 'demo'} online at {url}")
 
 
 def main():
@@ -374,7 +385,7 @@ def main():
     phone = ThreadingHTTPServer(("0.0.0.0", PHONE_PORT), Phone)
     presenter = ThreadingHTTPServer(("127.0.0.1", PRESENTER_PORT), Presenter)  # never reachable from phones
     threading.Thread(target=phone.serve_forever, daemon=True).start()
-    threading.Thread(target=start_tunnel, daemon=True).start()
+    start_tunnels()
     print(f"broker {host}\npresenter page: http://localhost:{PRESENTER_PORT}  (Ctrl+C to stop)")
     try:
         presenter.serve_forever()

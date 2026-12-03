@@ -47,9 +47,8 @@
   </div>
   <div class="card">
     <div class="row">
-      <button class="main" id="taken">Taken</button>
+      <button class="main" id="close">Close lids now</button>
       <button id="toggle">Pause demo</button>
-      <button id="reset">Mark box free</button>
       <button id="kick">Log out all phones</button>
       <button id="qrmode">QR: demo page</button>
       <button id="tunnel" title="Use when the public link stops working; phones then scan the new QR">New public link</button>
@@ -69,9 +68,8 @@
   const qr = new QRCode(qrBox, { width: 440, height: 440, correctLevel: QRCode.CorrectLevel.M });
   let shownUrl = null;
   const post = path => fetch(path, { method: 'POST' }).then(tick);
-  document.getElementById('taken').onclick = () => post('/api/taken');
+  document.getElementById('close').onclick = () => post('/api/close');
   document.getElementById('toggle').onclick = () => post('/api/toggle');
-  document.getElementById('reset').onclick = () => post('/api/reset');
   document.getElementById('kick').onclick = () => post('/api/kick');
   document.getElementById('tunnel').onclick = () => post('/api/tunnel');
   document.getElementById('qrmode').onclick = () => post('/api/qr');
@@ -118,13 +116,14 @@
     const expo = s.qr === 'expo';
     document.getElementById('qrmode').textContent = expo ? 'QR: MedAlert app' : 'QR: demo page';
     document.querySelector('.qr p').textContent = expo ? 'Scan to try the MedAlert app in your browser' : 'Scan, pick a box, and watch the lid open';
-    document.getElementById('url').textContent = expo ? `${s.url} · run "npm run demo" in MobileApp, same Wi-Fi`
+    document.getElementById('url').textContent = expo ? (s.url ? `${s.url} · needs "npm run demo" running in MobileApp`
+                                                              : 'Waiting for the app link…')
                                                : s.public_url ? `${s.public_url} · new code in ${s.next_code_in}s`
                                                               : 'Waiting for the public link…';
     document.getElementById('toggle').textContent = s.enabled ? 'Pause demo' : 'Resume demo';
-    const d = s.dose;
-    const dose = !d ? 'none yet' : `${d.actions.map(a => 'ABCDEF'[a.compartment - 1] + '×' + a.quantity).join(', ')} → ${d.status}`;
-    document.getElementById('facts').innerHTML = `Phones connected: <b>${s.sessions}</b><br>Current dose: <b>${dose}</b>`;
+    const l = s.lids;
+    const lids = !l ? 'none yet' : `${l.compartments.map(c => 'ABCDEF'[c - 1]).join(', ')} → ${l.open ? 'open' : 'closed'}`;
+    document.getElementById('facts').innerHTML = `Phones connected: <b>${s.sessions}</b><br>Last lids: <b>${lids}</b>`;
     const log = document.getElementById('log');
     log.textContent = s.log.join('\n');
     log.scrollTop = log.scrollHeight;

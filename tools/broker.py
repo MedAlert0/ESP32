@@ -18,12 +18,17 @@ def _define(text, name):
     return m.group(1)
 
 
+def prefix():
+    """Topic root of the box, e.g. "medalert/pillbox1/" (BOX_ID in secrets.h, see mqtt-spec.md)."""
+    return f'medalert/{_define((INCLUDE / "secrets.h").read_text(encoding="utf-8"), "BOX_ID")}/'
+
+
 def connect(name, on_connect, on_message):
     """Start a background MQTT client; returns (client, broker host)."""
     secrets = (INCLUDE / "secrets.h").read_text(encoding="utf-8")
     uri = urlparse(_define(secrets, "MQTT_URI"))  # mqtts://host:8883
     ca_pem = re.search(r'R"PEM\((.*?)\)PEM"', (INCLUDE / "ca_cert.h").read_text(encoding="utf-8"), re.S).group(1)
-    # Own client id, so the box's persistent session ("medalert-box-01") is never kicked off.
+    # Own client id, so the box's persistent session (client id = BOX_ID) is never kicked off.
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"medalert-{name}-{int(time.time())}")
     client.username_pw_set(_define(secrets, "MQTT_USER"), _define(secrets, "MQTT_PASSWORD"))
     client.tls_set_context(ssl.create_default_context(cadata=ca_pem))

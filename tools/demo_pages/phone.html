@@ -22,15 +22,9 @@
   h2 { font-size: 15px; color: var(--muted); font-weight: 600; margin: 20px 0 10px; }
   .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .box { background: var(--card); border: 2px solid var(--line); border-radius: 14px; padding: 12px 6px;
-         text-align: center; user-select: none; cursor: pointer; }
+         text-align: center; user-select: none; cursor: pointer; font: inherit; color: inherit; }
   .box .letter { font-size: 26px; font-weight: 700; color: var(--brand); }
-  .box .qty { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 6px;
-              visibility: hidden; }
   .box.on { border-color: var(--brand); background: #fbeef2; }
-  .box.on .qty { visibility: visible; }
-  .qty button { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--brand);
-                background: #fff; color: var(--brand); font-size: 16px; line-height: 1; padding: 0; }
-  .qty span { font-size: 13px; white-space: nowrap; }
   .go { width: 100%; margin-top: 18px; padding: 16px; border: 0; border-radius: 14px; font-size: 17px;
         font-weight: 600; background: var(--brand); color: #fff; }
   .go:disabled { background: #c9b8be; }
@@ -50,7 +44,7 @@
 </header>
 <main>
   <div class="status" id="status"><b>Connecting…</b><span>&nbsp;</span></div>
-  <h2>Which boxes, and how many pills?</h2>
+  <h2>Which boxes?</h2>
   <div class="grid" id="grid"></div>
   <button class="go" id="go" disabled>Open the box</button>
   <div class="err" id="err"></div>
@@ -61,23 +55,23 @@
     <div class="err" id="tuneerr"></div>
   </section>
 </main>
-<footer>The real app plans doses ahead. In this demo the box opens straight away.</footer>
+<footer>Like refilling from the app: the lids open, then close again by themselves.</footer>
 <script>
-  const picked = {};               // compartment -> pills
+  const picked = new Set();        // compartments 1-6
   const grid = document.getElementById('grid');
   "ABCDEF".split('').forEach((letter, i) => {
     const c = i + 1;
-    const el = document.createElement('div');
+    const el = document.createElement('button');
+    el.type = 'button';
     el.className = 'box';
-    el.innerHTML = `<div class="letter">${letter}</div>
-      <div class="qty"><button aria-label="fewer">−</button><span>1</span><button aria-label="more">+</button></div>`;
-    const [minus, label, plus] = el.querySelectorAll('.qty > *');
-    const show = () => { label.textContent = picked[c]; };
-    const set = n => { if (n > 0) picked[c] = n; else delete picked[c];  // 0 = box not in the dose
-                       el.classList.toggle('on', n > 0); if (n > 0) show(); refresh(); };
-    el.onclick = () => set(picked[c] ? 0 : 1);
-    minus.onclick = e => { e.stopPropagation(); set(picked[c] - 1); };
-    plus.onclick = e => { e.stopPropagation(); picked[c] = Math.min(10, picked[c] + 1); show(); };
+    el.setAttribute('aria-pressed', 'false');
+    el.innerHTML = `<div class="letter">${letter}</div>`;
+    el.onclick = () => {
+      if (picked.has(c)) picked.delete(c); else picked.add(c);
+      el.classList.toggle('on', picked.has(c));
+      el.setAttribute('aria-pressed', String(picked.has(c)));
+      refresh();
+    };
     grid.appendChild(el);
   });
 
@@ -113,18 +107,15 @@
 
   let last = null;
   const go = document.getElementById('go'), err = document.getElementById('err'), box = document.getElementById('status');
-  function refresh() { go.disabled = !last || !last.enabled || last.busy || !Object.keys(picked).length; }
+  function refresh() { go.disabled = !last || !last.enabled || last.busy || !picked.size; }
 
-  function letters(actions) { return actions.map(a => 'ABCDEF'[a.compartment - 1]).join(', '); }
+  function letters(comps) { return comps.map(c => 'ABCDEF'[c - 1]).join(', '); }
   function render(s) {
     last = s;
     let title = 'Box ready', sub = 'Pick one or more boxes below', ok = false;
     if (!s.enabled) { title = 'Demo paused'; sub = 'The presenter paused the demo'; }
-    else if (s.dose && s.dose.status === 'sent') { title = 'Box ' + letters(s.dose.actions);
-      sub = 'Take the pills, then press Taken. Lids open one at a time.'; }
-    else if (s.dose && s.dose.status === 'taken') { title = 'Dose taken ✓'; sub = 'A caregiver would get this as a notification'; ok = true; }
-    else if (s.dose && (s.dose.status === 'partial' || s.dose.status === 'failed')) { title = 'Dose missed';
-      sub = 'A caregiver would be told which boxes were not taken'; }
+    else if (s.lids && s.lids.open) { title = 'Box ' + letters(s.lids.compartments) + ' open';
+      sub = 'Lids open one at a time, and close again in a few seconds'; ok = true; }
     box.className = 'status' + (ok ? ' ok' : '');
     box.innerHTML = `<b>${title}</b><span>${sub}</span>`;
     renderTune(s);
@@ -142,10 +133,10 @@
   go.onclick = async () => {
     err.textContent = '';
     go.disabled = true;
-    const actions = Object.entries(picked).map(([c, q]) => ({ compartment: +c, quantity: q }));
+    const compartments = [...picked];
     try {
-      const r = await fetch('/api/dose', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                           body: JSON.stringify({ actions }) });
+      const r = await fetch('/api/open', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                           body: JSON.stringify({ compartments }) });
       const s = await r.json();
       if (!r.ok) err.textContent = s.error || 'Something went wrong'; else render(s);
     } catch (e) { err.textContent = 'No connection'; }

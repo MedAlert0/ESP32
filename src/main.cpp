@@ -1,32 +1,32 @@
 // MedAlert pill box - ESP32 firmware
 //
-// At dose time the server publishes pills/intake. The box blinks and buzzes until the patient
+// At dose time the server publishes command/dose. The box blinks and buzzes until the patient
 // presses Taken, then opens the lid of each compartment in turn, shows how many pills to take,
-// and waits for Taken again. On pills/status it sends "started" once when that first press
-// stops the alarm, then ONE summary when the dose ends (all taken, timed out, or too late).
+// and waits for Taken again. On event/status it sends "started" once when that first press
+// stops the alarm, then ONE final status when the dose ends: taken, or missed with a reason.
 //
-// MQTT (contract: mqtt-spec.md from Martin; read "Raspberry Pi" as this ESP32)
-//   sub pills/intake         {"eventid":101,"timestamp":"...Z","safeTimeframeMinutes":30,
+// MQTT (contract: Backend repo docs/mqtt-spec.md, owned by Martin). Every topic starts with
+// medalert/<BOX_ID>/ (BOX_ID in secrets.h, also our client id). Every message we send has "sentAt".
+//   sub command/dose         {"eventId":101,"scheduledAt":"...Z","deadlineAt":"...Z",
 //                             "actions":[{"compartment":3,"quantity":2}]}   compartment 1-6 = A-F
-//   pub pills/status         {"eventid":101,"status":"started","timestamp":"...Z"}   patient pressed Taken to stop the alarm
-//                            {"eventid":101,"status":"taken"|"partial"|"failed","timestamp":"...Z",
-//                             "results":[{"compartment":3,"quantity":2,"status":"taken"},
-//                                        {"compartment":5,"quantity":1,"status":"failed","reason":"timeout"}]}
-//                            reason: "timeout" = safe window ran out while the lid waited,
-//                                    "late"    = command arrived after the window, no lid opened
-//                                    "power"   = the box was off when the window ran out (new, agree with Martin)
-//   every message we publish also carries "deviceName":"esp"
-//   pub pills/system/status  {"online":true} on connect, {"online":false} as Last Will
-//   pub pills/system/status  (same topic) retained, QoS 1 (our proposal, agree with Martin)
-//                            {"status":"problem","timestamp":"...Z"}  Failed button pressed: motors off,
+//   sub command/dose/cancel  {"eventId":101,"reason":"missed"}   ends that dose if it is running
+//   sub command/lids         {"action":"open"|"close","compartments":[1,3,5]}  (QoS 0: no stale
+//                            moves after a reconnect). Ignored during a dose or in manual mode.
+//   pub event/status         {"eventId":101,"status":"started"}   patient pressed Taken to stop the alarm
+//                            {"eventId":101,"status":"taken"} or {"eventId":101,"status":"missed","reason":...}
+//                            reason: "timeout"   = safe window ran out while the box waited,
+//                                    "late"      = command arrived after deadlineAt, no lid opened
+//                                    "power"     = the box was off when the window ran out
+//                                    "cancelled" = command/dose/cancel arrived
+//   pub state/online         retained: {"online":true} on connect, {"online":false} as Last Will
+//   pub state/fault          retained: {"active":true,"since":"...Z"} Failed button pressed: motors off,
 //                                    lids are opened by hand, reminders/LCD/buzzer/Taken keep working.
-//                                    Sent again on every reconnect while the problem lasts.
-//                            {"status":"fixed","timestamp":"...Z"}    Failed button held 3 s: motors back on
-//   sub pills/open           {"deviceName":"Backend","compartments":[1,3,5]}  opens those lids (QoS 0)
-//   sub pills/close          same payload, closes them. Both ignored during a dose or in manual mode.
-//   sub pills/test/taken    any payload = a Taken press (test only, not in the contract)
-//   sub pills/test/motion    "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
+//                            {"active":false}  Failed button held 3 s: motors back on.
+//                            Sent again on every connect, so the broker always holds the current value.
+//   sub dev/taken            any payload = a Taken press (test only)
+//   sub dev/motion           "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
 //                            (test only, back to the LID_* / *_MS defaults on restart)
+//   The retained `schedule` topic is not subscribed: the box has no use for it yet.
 //
 // Serial test protocol (USB, 115200 baud, one command per line):
 //   PC -> ESP32:  PING                                         -> PONG
@@ -94,7 +94,7 @@ const uint32_t FIX_HOLD_MS = 3000;  // hold Failed this long (in manual mode) to
 struct Action { int compartment, quantity; };
 struct Dose {
   long eventid;
-  bool fromMqtt;            // only MQTT doses report on pills/status
+  bool fromMqtt;            // only MQTT doses report on event/status
   time_t deadline;          // 0 = no late check
   int count;
   Action actions[NUM_COMPARTMENTS];
@@ -115,21 +115,31 @@ int lidPos[NUM_COMPARTMENTS];
 
 // Manual mode: the lid mechanism failed, so no servo moves; the patient opens lids by hand.
 // Kept in flash, so a fault that resets the ESP32 doesn't quietly switch the motors back on.
-volatile bool manualMode = false;   // read by the MQTT task on reconnect
+volatile bool manualMode = false;
+time_t faultSince = 0;              // when manual mode started (kept in flash); 0 = not known yet
+volatile bool sendFault = false;    // state/fault must go out (press, hold, or a new connection)
 Preferences prefs;
 
 esp_mqtt_client_handle_t mqtt = nullptr;
-// Every message we publish says who sent it (team convention: esp, laptop, the phone's name, ...).
-#define DEVICE_NAME "esp"
-// shortcut: pills/test/taken acts as a remote Taken press for testing; remove before the real product,
-// or anyone with the broker login could mark a dose as taken.
+#define TOPIC(t) "medalert/" BOX_ID "/" t
+#define T_DOSE TOPIC("command/dose")
+#define T_CANCEL TOPIC("command/dose/cancel")
+#define T_LIDS TOPIC("command/lids")
+#define T_STATUS TOPIC("event/status")
+#define T_ONLINE TOPIC("state/online")
+#define T_FAULT TOPIC("state/fault")
+#define T_DEV_TAKEN TOPIC("dev/taken")
+#define T_DEV_MOTION TOPIC("dev/motion")
+volatile long cancelReq = 0;        // eventId from command/dose/cancel, handled in loop()
+// shortcut: dev/taken acts as a remote Taken press for testing; the spec says only test builds may
+// subscribe (the broker ACL should block dev/ in production), or anyone could mark a dose as taken.
 volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
-// The whole lid motion; pills/test/motion can change it (same shortcut as above).
+// The whole lid motion; dev/motion can change it (same shortcut as above).
 struct Motion { int open, rest, close, sweepMs, returnMs, settleMs; };
 Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS};
 Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
 volatile bool motionPending = false;
-// pills/open / pills/close: bit i = compartment i+1. Set by the MQTT task, cleared by loop() after the moves.
+// command/lids open / close: bit i = compartment i+1. Set by the MQTT task, cleared by loop() after the moves.
 volatile uint8_t lidOpenReq = 0, lidCloseReq = 0;
 
 // Same limits as demo_server.py. rest < open keeps the open turn going the right way; close can be on
@@ -218,12 +228,13 @@ void pollFailedButton() {
 // ---------------- Time ----------------
 bool timeValid() { return time(nullptr) > 1700000000; }  // NTP has synced
 
-void isoNow(char *out, size_t len) {
-  time_t now = time(nullptr);
+void isoAt(time_t when, char *out, size_t len) {
   struct tm t;
-  gmtime_r(&now, &t);
+  gmtime_r(&when, &t);
   strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &t);
 }
+
+void isoNow(char *out, size_t len) { isoAt(time(nullptr), out, len); }
 
 // ---------------- RTC ----------------
 // The ESP32 forgets the time on every power cut; the RTC has a coin cell and keeps counting.
@@ -285,54 +296,33 @@ time_t parseIso(const char *s) {
 }
 
 // ---------------- MQTT ----------------
-// Once per dose, when the patient stops the alarm and the first lid opens (not per compartment).
-void publishStarted(long eventid) {
-  if (mqtt == nullptr) { LOG("no mqtt, started for %ld not sent", eventid); return; }
-  char ts[25], msg[128];
+// "started" once per dose (first Taken press), then "taken" or "missed" (with reason) when it ends.
+void publishStatus(long eventId, const char *status, const char *reason) {
+  if (mqtt == nullptr) { LOG("no mqtt, %s for %ld not sent", status, eventId); return; }
+  char ts[25], msg[160];
   isoNow(ts, sizeof(ts));
-  snprintf(msg, sizeof(msg), "{\"deviceName\":\"" DEVICE_NAME "\",\"eventid\":%ld,\"status\":\"started\",\"timestamp\":\"%s\"}", eventid, ts);
-  esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
-  LOG("pub pills/status %s", msg);
+  if (reason) snprintf(msg, sizeof(msg), "{\"eventId\":%ld,\"status\":\"%s\",\"reason\":\"%s\",\"sentAt\":\"%s\"}",
+                       eventId, status, reason, ts);
+  else snprintf(msg, sizeof(msg), "{\"eventId\":%ld,\"status\":\"%s\",\"sentAt\":\"%s\"}", eventId, status, ts);
+  // shortcut: esp-mqtt drops a stored QoS 1 message after ~30 s offline; the backend then marks the dose missed itself.
+  esp_mqtt_client_enqueue(mqtt, T_STATUS, msg, 0, 1, 0, true);
+  LOG("pub " T_STATUS " %s", msg);
 }
 
-// One summary per dose. Actions not marked taken are "failed" with `reason`.
-void publishSummary(const Dose &d, const char *reason) {
-  int nTaken = 0;
-  for (int i = 0; i < d.count; i++) nTaken += d.taken[i];
-  const char *overall = nTaken == d.count ? "taken" : nTaken == 0 ? "failed" : "partial";
-  if (mqtt == nullptr) { LOG("no mqtt, %s for %ld not sent", overall, d.eventid); return; }
-
-  char ts[25], msg[512];
+// Retained, so a restarted backend still sees the current state. Runs in loop() (it writes flash).
+void publishFault() {
+  char ts[25], since[25], msg[112];
   isoNow(ts, sizeof(ts));
-  JsonDocument doc;
-  doc["deviceName"] = DEVICE_NAME;
-  doc["eventid"] = d.eventid;
-  doc["status"] = overall;
-  doc["timestamp"] = ts;
-  JsonArray results = doc["results"].to<JsonArray>();
-  for (int i = 0; i < d.count; i++) {
-    JsonObject r = results.add<JsonObject>();
-    r["compartment"] = d.actions[i].compartment;
-    r["quantity"] = d.actions[i].quantity;
-    r["status"] = d.taken[i] ? "taken" : "failed";
-    if (!d.taken[i]) r["reason"] = reason;
+  if (manualMode) {
+    // Pressed while the clock was unknown: `since` becomes the first moment the clock is known.
+    if (faultSince == 0) { faultSince = time(nullptr); prefs.putLong64("faultSince", faultSince); }
+    isoAt(faultSince, since, sizeof(since));
+    snprintf(msg, sizeof(msg), "{\"active\":true,\"since\":\"%s\",\"sentAt\":\"%s\"}", since, ts);
+  } else {
+    snprintf(msg, sizeof(msg), "{\"active\":false,\"sentAt\":\"%s\"}", ts);
   }
-  serializeJson(doc, msg, sizeof(msg));   // 6 results fit in ~450 bytes
-  // shortcut: esp-mqtt drops a stored QoS 1 message after ~30 s offline; sprint 2 failure handling.
-  esp_mqtt_client_enqueue(mqtt, "pills/status", msg, 0, 1, 0, true);
-  LOG("pub pills/status %s", msg);
-}
-
-// Retained, so a restarted backend still sees the current state.
-// shortcut: like publishSummary, a "fixed" sent while offline >30 s is lost and the broker keeps
-// "problem"; upgrade by re-sending the state on reconnect once Martin's backend treats it as state.
-void publishProblem(const char *status) {
-  if (mqtt == nullptr) { LOG("no mqtt, problem %s not sent", status); return; }
-  char ts[25], msg[112];
-  isoNow(ts, sizeof(ts));
-  snprintf(msg, sizeof(msg), "{\"deviceName\":\"" DEVICE_NAME "\",\"status\":\"%s\",\"timestamp\":\"%s\"}", status, ts);
-  esp_mqtt_client_enqueue(mqtt, "pills/system/status", msg, 0, 1, 1, true);
-  LOG("pub pills/system/status %s", msg);
+  esp_mqtt_client_enqueue(mqtt, T_FAULT, msg, 0, 1, 1, true);
+  LOG("pub " T_FAULT " %s", msg);
 }
 
 // Runs in the MQTT task: validate and queue only, loop() moves the servos.
@@ -342,8 +332,8 @@ void handleDispenseJson(const char *data, int len) {
 
   Dose d = {};
   d.fromMqtt = true;
-  if (!doc["eventid"].is<long>()) { LOG("dispense: no numeric eventid"); return; }
-  d.eventid = doc["eventid"];
+  if (!doc["eventId"].is<long>()) { LOG("dispense: no numeric eventId"); return; }
+  d.eventid = doc["eventId"];
 
   JsonArray actions = doc["actions"];
   if (actions.isNull() || actions.size() < 1 || actions.size() > NUM_COMPARTMENTS) {
@@ -361,18 +351,14 @@ void handleDispenseJson(const char *data, int len) {
     d.actions[d.count++] = {comp, qty};
   }
 
-  time_t ts = parseIso(doc["timestamp"].as<const char *>());
-  int window = doc["safeTimeframeMinutes"] | 0;
-  if (ts > 0 && window > 0) d.deadline = ts + window * 60;
+  d.deadline = parseIso(doc["deadlineAt"].as<const char *>());
+  if (d.deadline == 0) { LOG("dispense %ld: bad deadlineAt", d.eventid); return; }
 
   if (xQueueSend(doseQueue, &d, 0) != pdTRUE) LOG("dispense %ld: queue full", d.eventid);
 }
 
-// {"deviceName":"Backend","compartments":[1,3,5]} -> bitmask, 0 if anything is wrong.
-uint8_t parseCompartments(const char *data, int len) {
-  JsonDocument doc;
-  if (deserializeJson(doc, data, len)) return 0;
-  JsonArray comps = doc["compartments"];
+// [1,3,5] -> bitmask, 0 if anything is wrong.
+uint8_t parseCompartments(JsonArray comps) {
   if (comps.isNull() || comps.size() < 1) return 0;
   uint8_t mask = 0;
   for (JsonVariant v : comps) {
@@ -383,41 +369,63 @@ uint8_t parseCompartments(const char *data, int len) {
   return mask;
 }
 
-// Runs in the MQTT task; refused while the previous request is still being moved.
-void handleLidRequest(volatile uint8_t &req, const char *name, const char *data, int len) {
-  uint8_t mask = parseCompartments(data, len);
-  if (mask == 0) LOG("%s: bad payload", name);
-  else if (req != 0) LOG("%s: busy, refused", name);
-  else req = mask;
+// {"action":"open","compartments":[1,3,5]}. Runs in the MQTT task; refused while the previous
+// request is still being moved.
+void handleLids(const char *data, int len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, data, len)) { LOG("lids: bad json"); return; }
+  const char *action = doc["action"] | "";
+  bool open = strcmp(action, "open") == 0;
+  if (!open && strcmp(action, "close") != 0) { LOG("lids: bad action '%s'", action); return; }
+  uint8_t mask = parseCompartments(doc["compartments"]);
+  if (mask == 0) LOG("lids: bad compartments");
+  else if (lidOpenReq || lidCloseReq) LOG("lids: busy, refused");
+  else if (open) lidOpenReq = mask;
+  else lidCloseReq = mask;
+}
+
+// {"eventId":101,"reason":"missed"}: loop() ends that dose if it is the one running.
+void handleCancel(const char *data, int len) {
+  JsonDocument doc;
+  if (deserializeJson(doc, data, len) || !doc["eventId"].is<long>()) { LOG("cancel: bad payload"); return; }
+  cancelReq = doc["eventId"];
+}
+
+bool topicIs(esp_mqtt_event_handle_t e, const char *t) {
+  return e->topic_len == (int)strlen(t) && strncmp(e->topic, t, e->topic_len) == 0;
 }
 
 void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
   esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
   switch ((esp_mqtt_event_id_t)id) {
-    case MQTT_EVENT_CONNECTED:
+    case MQTT_EVENT_CONNECTED: {
       LOG("mqtt connected (session present: %d)", e->session_present);
-      esp_mqtt_client_publish(mqtt, "pills/system/status", "{\"deviceName\":\"" DEVICE_NAME "\",\"online\":true}", 0, 1, 0);
-      if (manualMode) publishProblem("problem");   // also covers a press made before Wi-Fi was up
-      esp_mqtt_client_subscribe(mqtt, "pills/intake", 1);
-      esp_mqtt_client_subscribe(mqtt, "pills/test/taken", 0);  // QoS 0: no stale presses after a reconnect
-      esp_mqtt_client_subscribe(mqtt, "pills/test/motion", 1);
-      esp_mqtt_client_subscribe(mqtt, "pills/open", 0);    // QoS 0: no stale opens after a reconnect
-      esp_mqtt_client_subscribe(mqtt, "pills/close", 0);
+      char ts[25], msg[64];
+      isoNow(ts, sizeof(ts));
+      snprintf(msg, sizeof(msg), "{\"online\":true,\"sentAt\":\"%s\"}", ts);
+      esp_mqtt_client_publish(mqtt, T_ONLINE, msg, 0, 1, 1);
+      sendFault = true;   // loop() re-publishes the fault state, so the retained value is always current
+      esp_mqtt_client_subscribe(mqtt, T_DOSE, 1);
+      esp_mqtt_client_subscribe(mqtt, T_CANCEL, 1);
+      esp_mqtt_client_subscribe(mqtt, T_LIDS, 0);         // QoS 0: no stale moves after a reconnect
+      esp_mqtt_client_subscribe(mqtt, T_DEV_TAKEN, 0);    // QoS 0: no stale presses after a reconnect
+      esp_mqtt_client_subscribe(mqtt, T_DEV_MOTION, 1);
       break;
+    }
     case MQTT_EVENT_DISCONNECTED:
       LOG("mqtt disconnected");
       break;
     case MQTT_EVENT_DATA:
-      if (e->topic_len == 12 && strncmp(e->topic, "pills/intake", 12) == 0) {
+      if (topicIs(e, T_DOSE)) {
         if (e->data_len != e->total_data_len) LOG("dispense: message too big, dropped");
         else handleDispenseJson(e->data, e->data_len);
-      } else if (e->topic_len == 10 && strncmp(e->topic, "pills/open", 10) == 0) {
-        handleLidRequest(lidOpenReq, "open", e->data, e->data_len);
-      } else if (e->topic_len == 11 && strncmp(e->topic, "pills/close", 11) == 0) {
-        handleLidRequest(lidCloseReq, "close", e->data, e->data_len);
-      } else if (e->topic_len == 16 && strncmp(e->topic, "pills/test/taken", 16) == 0) {
+      } else if (topicIs(e, T_CANCEL)) {
+        handleCancel(e->data, e->data_len);
+      } else if (topicIs(e, T_LIDS)) {
+        handleLids(e->data, e->data_len);
+      } else if (topicIs(e, T_DEV_TAKEN)) {
         remoteTaken = true;
-      } else if (e->topic_len == 17 && strncmp(e->topic, "pills/test/motion", 17) == 0) {
+      } else if (topicIs(e, T_DEV_MOTION)) {
         char buf[48] = {};   // payload is not null-terminated
         memcpy(buf, e->data, e->data_len < 47 ? e->data_len : 47);
         Motion m;
@@ -439,15 +447,16 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
 void startMqtt() {
   esp_mqtt_client_config_t cfg = {};
   cfg.uri = MQTT_URI;
-  cfg.client_id = MQTT_CLIENT_ID;
+  cfg.client_id = BOX_ID;
   cfg.username = MQTT_USER;
   cfg.password = MQTT_PASSWORD;
   cfg.cert_pem = CA_CERT;
   cfg.disable_clean_session = 1;          // broker keeps commands sent while we're offline
   cfg.keepalive = 30;
-  cfg.lwt_topic = "pills/system/status";
-  cfg.lwt_msg = "{\"deviceName\":\"" DEVICE_NAME "\",\"online\":false}";
+  cfg.lwt_topic = T_ONLINE;
+  cfg.lwt_msg = "{\"online\":false}";
   cfg.lwt_qos = 1;
+  cfg.lwt_retain = 1;
   mqtt = esp_mqtt_client_init(&cfg);
   esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
   esp_mqtt_client_start(mqtt);            // reconnects by itself from here on
@@ -560,9 +569,11 @@ void redraw() {
 void enterManual() {
   manualMode = true;
   prefs.putBool("manual", true);
+  faultSince = timeValid() ? time(nullptr) : 0;
+  prefs.putLong64("faultSince", faultSince);
   for (int i = 0; i < NUM_COMPARTMENTS; i++) if (SERVO_PINS[i] >= 0) servos[i].release();
   LOG("failed button: manual mode, motors off");
-  publishProblem("problem");
+  sendFault = true;
   setColor(255, 0, 0);   // red = problem
   showStatus("Lid problem", "Open by hand");
   beep(600);
@@ -574,8 +585,10 @@ void enterManual() {
 void leaveManual() {
   manualMode = false;
   prefs.putBool("manual", false);
+  faultSince = 0;
+  prefs.putLong64("faultSince", 0);
   LOG("failed button held: motors on");
-  publishProblem("fixed");
+  sendFault = true;
   setColor(0, 255, 0);
   showStatus("Fixed", "Lids automatic");
   beep(100); delay(100); beep(100);
@@ -587,7 +600,7 @@ void startDose(const Dose &d) {
   if (d.fromMqtt && alreadySeen(d.eventid)) { LOG("dispense %ld: duplicate, ignored", d.eventid); return; }
   if (d.deadline > 0 && timeValid() && time(nullptr) > d.deadline) {
     LOG("dispense %ld: too late, not opened", d.eventid);
-    if (d.fromMqtt) publishSummary(d, "late");
+    if (d.fromMqtt) publishStatus(d.eventid, "missed", "late");
     return;
   }
   cur = d;
@@ -605,17 +618,18 @@ void onAcknowledged() {
   stopRinging();
   saveDose();
   openCurrentLid();
-  publishStarted(cur.eventid);
+  publishStatus(cur.eventid, "started", nullptr);
 }
 
 // Dose over: report once, back to idle.
 void finishDose(const char *reason) {
   // shortcut: in the first seconds after boot mqtt is still nullptr, so a summary then is only logged
-  // and lost; upgrade by keeping the saved dose until the summary is enqueued.
-  if (cur.fromMqtt) publishSummary(cur, reason);
+  // and lost; upgrade by keeping the saved dose until the status is enqueued.
+  bool allTaken = cur.taken[cur.count - 1];   // the last one is only taken if all before it were
+  // A partly taken dose is "missed" too: the spec has no per-compartment detail.
+  if (cur.fromMqtt) publishStatus(cur.eventid, allTaken ? "taken" : "missed", allTaken ? nullptr : reason);
   clearDose();
   curStep = -1;
-  bool allTaken = cur.taken[cur.count - 1];   // the last one is only taken if all before it were
   LOG("dose %ld %s", cur.eventid, allTaken ? "taken" : reason);
   if (allTaken) {
     setColor(0, 255, 0);   // green = done
@@ -637,15 +651,17 @@ void onTaken() {
   finishDose(nullptr);
 }
 
-// Safe window ran out while a lid was open: close it, the rest counts as failed.
-// The check runs every loop, so a deadline that passed more than a minute ago means the box was
-// off (or had no clock) at that moment: that's a power problem, not the patient running out of time.
+// Dose ends before everything was taken: close the open lid and report missed.
 // Still ringing = no lid was opened, so there is nothing to close.
-void onTimeout() {
+void abortDose(const char *reason) {
   if (ringing) stopRinging();
   else closeLid(cur.actions[curStep].compartment - 1);
-  finishDose(time(nullptr) - cur.deadline > 60 ? "power" : "timeout");
+  finishDose(reason);
 }
+
+// The check runs every loop, so a deadline that passed more than a minute ago means the box was
+// off (or had no clock) at that moment: that's a power problem, not the patient running out of time.
+void onTimeout() { abortDose(time(nullptr) - cur.deadline > 60 ? "power" : "timeout"); }
 
 // ---------------- Serial commands ----------------
 void replyErr(const char *id, const char *reason) {
@@ -740,6 +756,7 @@ void setup() {
 
   prefs.begin("medalert", false);
   manualMode = prefs.getBool("manual", false);
+  faultSince = prefs.getLong64("faultSince", 0);
   if (manualMode) LOG("manual mode from flash, motors stay off");
   prefs.getBytes("seen", seenIds, sizeof(seenIds));   // leaves the array as is if nothing was saved
   seenCount = prefs.getInt("seenCount", 0);
@@ -805,7 +822,18 @@ void loop() {
     lidOpenReq = 0;
     lidCloseReq = 0;
   }
-  if (remoteTaken) { remoteTaken = false; pressed = true; LOG("remote taken (pills/test/taken)"); }
+  // An active fault waits for a known clock, so `since` is a real time.
+  if (sendFault && mqtt != nullptr && (!manualMode || faultSince > 0 || timeValid())) {
+    sendFault = false;
+    publishFault();
+  }
+  if (cancelReq) {
+    long id = cancelReq;
+    cancelReq = 0;
+    if (curStep >= 0 && cur.fromMqtt && cur.eventid == id) { LOG("dose %ld cancelled by the backend", id); abortDose("cancelled"); }
+    else LOG("cancel %ld: not the running dose, ignored", id);
+  }
+  if (remoteTaken) { remoteTaken = false; pressed = true; LOG("remote taken (dev/taken)"); }
   if (pressed) LOG("taken button pressed (%s)", curStep >= 0 ? "dose active" : "idle, ignored");
   if (curStep >= 0 && pressed) { if (ringing) onAcknowledged(); else onTaken(); }
   else if (curStep >= 0 && cur.deadline > 0 && timeValid() && time(nullptr) > cur.deadline) onTimeout();

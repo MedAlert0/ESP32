@@ -10,7 +10,6 @@ import types
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
-from types import SimpleNamespace
 
 
 class FakeClient:
@@ -24,10 +23,11 @@ class FakeClient:
         pass
 
 
-sys.modules["broker"] = types.SimpleNamespace(connect=None)  # demo_server only needs the name at import
+sys.modules["broker"] = types.SimpleNamespace(connect=None, prefix=lambda: "medalert/pillbox1/")  # demo_server only needs the name at import
 import demo_server as ds  # noqa: E402
 
 ds.client = FakeClient()
+ds.LIDS_OPEN_S = 0.3   # so the auto-close happens during the test
 phone = ThreadingHTTPServer(("127.0.0.1", 0), ds.Phone)
 presenter = ThreadingHTTPServer(("127.0.0.1", 0), ds.Presenter)
 for s in (phone, presenter):
@@ -64,7 +64,7 @@ assert st == 200 and "Set-Cookie" not in h
 old = ds.code(int(time.time() // ds.WINDOW_S) - 2)
 st, h, _ = call(P + f"/?c={old}")
 assert "Set-Cookie" not in h, "a code from two windows ago must not work"
-assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]})[0] == 401
+assert call(P + "/api/open", {"compartments": [1]})[0] == 401
 assert call(P + "/api/status")[0] == 401
 
 # fresh code -> session cookie -> app page
@@ -73,78 +73,85 @@ assert st == 303 and "HttpOnly" in h["Set-Cookie"]
 cookie = h["Set-Cookie"].split(";")[0]
 assert b"Open the box" in call(P + "/", cookie=cookie)[2]
 
-# bad doses are refused and never published
-for bad in ({"actions": []}, {"actions": [{"compartment": 7, "quantity": 1}]},
-            {"actions": [{"compartment": 1, "quantity": 11}]},
-            {"actions": [{"compartment": 2, "quantity": 1}, {"compartment": 2, "quantity": 1}]},
-            {"nope": 1}, {"actions": [{"compartment": "x", "quantity": 1}]}):
-    assert call(P + "/api/dose", bad, cookie)[0] == 400, bad
+# bad requests are refused and never published
+for bad in ({"compartments": []}, {"compartments": [7]}, {"compartments": [0]}, {"compartments": [2, 2]},
+            {"compartments": [1, 2, 3, 4, 5, 6, 1]}, {"nope": 1}, {"compartments": ["x"]}, {"compartments": 3}):
+    assert call(P + "/api/open", bad, cookie)[0] == 400, bad
 assert ds.client.sent == []
 
-# good dose -> published once; a second one while busy is refused
-st, _, body = call(P + "/api/dose", {"actions": [{"compartment": 3, "quantity": 2}, {"compartment": 1, "quantity": 1}]}, cookie)
+# good request -> one command/lids open (no command/dose, so no beeping); a second one while open is refused
+st, _, body = call(P + "/api/open", {"compartments": [3, 1]}, cookie)
 assert st == 200 and len(ds.client.sent) == 1
 topic, payload = ds.client.sent[0]
 msg = json.loads(payload)
-assert topic == "pills/intake" and [a["compartment"] for a in msg["actions"]] == [1, 3]
-assert msg["deviceName"].startswith("Phone ")   # the phone that asked, e.g. "Phone 1 · Windows"
-assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 409
+LIDS = "medalert/pillbox1/command/lids"
+assert topic == LIDS and msg["action"] == "open" and msg["compartments"] == [1, 3]
+assert msg["sentAt"].endswith("Z") and "deviceName" not in msg
+assert call(P + "/api/open", {"compartments": [2]}, cookie)[0] == 409
+assert json.loads(call(P + "/api/status", cookie=cookie)[2])["lids"] == {"compartments": [1, 3], "open": True}
 
+# the lids close by themselves, exactly once, and the box is free again
+time.sleep(ds.LIDS_OPEN_S + 0.3)
+closes = lambda: [p for t, p in ds.client.sent if t == LIDS and json.loads(p)["action"] == "close"]
+assert json.loads(closes()[-1])["compartments"] == [1, 3] and len(closes()) == 1
+assert json.loads(call(P + "/api/status", cookie=cookie)[2])["lids"]["open"] is False
+assert call(P + "/api/open", {"compartments": [2]}, cookie)[0] == 200
 
-def status(s):
-    ds.on_message(None, None, SimpleNamespace(payload=json.dumps({"eventid": msg["eventid"], "status": s}).encode()))
+# presenter closes early: one close, and the timer that fires later doesn't send a second one
+assert call(L + "/api/close", {})[0] == 200
+assert json.loads(ds.client.sent[-1][1]) | {"sentAt": 0} == {"action": "close", "compartments": [2], "sentAt": 0}
+time.sleep(ds.LIDS_OPEN_S + 0.3)
+assert len(closes()) == 2
+assert all(t in (LIDS, "medalert/pillbox1/dev/motion") for t, _ in ds.client.sent)
 
-
-status("taken"); status("failed"); status("taken")  # a repeat and a stray copy: the first summary wins
-assert json.loads(call(P + "/api/status", cookie=cookie)[2])["dose"]["status"] == "taken"
-assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 200  # free again
-
-# presenter controls: pause blocks doses, kick logs every phone out
-call(L + "/api/reset", {}); call(L + "/api/toggle", {})
-assert call(P + "/api/dose", {"actions": [{"compartment": 1, "quantity": 1}]}, cookie)[0] == 409
+# presenter controls: pause blocks opening, kick logs every phone out
+call(L + "/api/toggle", {})
+assert call(P + "/api/open", {"compartments": [1]}, cookie)[0] == 409
+call(L + "/api/toggle", {})
 call(L + "/api/kick", {})
 assert call(P + "/api/status", cookie=cookie)[0] == 401
-call(L + "/api/taken", {})
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
 c2 = h["Set-Cookie"].split(";")[0]
 assert f"Max-Age={ds.state['session_s']}" in h["Set-Cookie"]
 ds.sessions[c2.split("=", 1)[1]] = time.time() - 1  # pretend the 2 minutes are over
 assert call(P + "/api/status", cookie=c2)[0] == 401
-assert ds.client.sent[-1][0] == "pills/test/taken"
 
 # settings: bad values refused and not sent; good ones change new sessions and the lid motion
 M = dict(ds.MOTION)
+sent_before = len(ds.client.sent)
 for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion": M},
             {"session_min": 2, "motion": {**M, "open": 200}},           # past the servo's 180
             {"session_min": 2, "motion": {**M, "rest": M["open"]}},   # rest not below open: lid would turn the wrong way
             {"session_min": 2, "motion": {**M, "sweep_ms": 10}},
             {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
     assert call(L + "/api/settings", bad)[0] == 400, bad
-assert ds.client.sent[-1][0] == "pills/test/taken"
+assert len(ds.client.sent) == sent_before
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
-assert ds.client.sent[-1] == ("pills/test/motion", "70 65 31 500 300 200")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "70 65 31 500 300 200")
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 150}})[0] == 200  # no 90 cap any more
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "close": 40}})[0] == 200  # close may sit past rest
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
 assert "Max-Age=300" in h["Set-Cookie"]
 
 
-# QR toggle: app mode points at the MobileApp web version on this laptop, toggling again goes back to the demo
+# QR toggle: app mode points at the MobileApp's own tunnel (hidden until it's up), toggling again goes back to the demo
 assert call(L + "/api/qr", {})[0] == 200
-_, _, b = call(L + "/api/state")
-assert json.loads(b)["url"].startswith("http://") and json.loads(b)["url"].endswith(":8090"), b
+assert json.loads(call(L + "/api/state")[2])["url"] is None
+ds.state["expo_url"] = "https://app.trycloudflare.com"
+assert json.loads(call(L + "/api/state")[2])["url"] == "https://app.trycloudflare.com"
 call(L + "/api/qr", {})
 _, _, b = call(L + "/api/state")
-assert not (json.loads(b)["url"] or "").endswith(":8090"), b
+assert "app.trycloudflare" not in (json.loads(b)["url"] or ""), b
 
-# new public link: clears the old one (QR hidden) and starts a fresh tunnel; phones can't trigger it
+# new public link: clears both old links (QR hidden) and starts fresh tunnels; phones can't trigger it
 started, real_start, old_url = [], ds.start_tunnel, ds.state["public_url"]
-ds.start_tunnel = lambda: started.append(1)
+ds.start_tunnel = lambda key="public_url", port=None: started.append(key)
 ds.state["public_url"] = "https://old.trycloudflare.com"
 assert call(P + "/api/tunnel", {})[0] == 404
 assert call(L + "/api/tunnel", {})[0] == 200
 time.sleep(0.2)
-assert started == [1] and json.loads(call(L + "/api/state")[2])["url"] is None
+assert sorted(started) == ["expo_url", "public_url"] and json.loads(call(L + "/api/state")[2])["url"] is None
+assert ds.state["expo_url"] is None
 ds.start_tunnel, ds.state["public_url"] = real_start, old_url
 
 # tuning rights: a normal phone can't tune, an allowed one can, and losing the right stops it again
@@ -160,7 +167,7 @@ assert json.loads(b)["tuner"] and "Max-Age=" in h["Set-Cookie"]           # cook
 assert int(h["Set-Cookie"].split("Max-Age=")[1].split(";")[0]) > 60 * 60
 assert call(P + "/api/motion", {"motion": {**good, "rest": 80}}, tc)[0] == 400   # still checked
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 200
-assert ds.client.sent[-1] == ("pills/test/motion", "66 65 31 500 500 200")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "66 65 31 500 500 200")
 assert call(L + "/api/allow", {"id": me["id"], "allow": False})[0] == 200
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
 assert call(L + "/api/allow", {"id": 9999, "allow": True})[0] == 404
