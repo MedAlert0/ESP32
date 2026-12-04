@@ -123,11 +123,15 @@ for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion"
             {"session_min": 2, "motion": {**M, "open": 200}},           # past the servo's 180
             {"session_min": 2, "motion": {**M, "rest": M["open"]}},   # rest not below open: lid would turn the wrong way
             {"session_min": 2, "motion": {**M, "sweep_ms": 10}},
+            {"session_min": 2, "motion": {**M, "close_ms": 5000}},
             {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
     assert call(L + "/api/settings", bad)[0] == 400, bad
 assert len(ds.client.sent) == sent_before
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
-assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "70 65 31 500 300 200")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "70 65 31 500 300 200 500 0")
+assert call(L + "/api/settings", {"session_min": 2, "motion": {**M, "stay_open": 2}})[0] == 400
+assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "stay_open": 1}})[0] == 200
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "172 65 31 500 500 200 500 1")
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 150}})[0] == 200  # no 90 cap any more
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "close": 40}})[0] == 200  # close may sit past rest
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
@@ -167,7 +171,7 @@ assert json.loads(b)["tuner"] and "Max-Age=" in h["Set-Cookie"]           # cook
 assert int(h["Set-Cookie"].split("Max-Age=")[1].split(";")[0]) > 60 * 60
 assert call(P + "/api/motion", {"motion": {**good, "rest": 80}}, tc)[0] == 400   # still checked
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 200
-assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "66 65 31 500 500 200")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "66 65 31 500 500 200 500 0")
 assert call(L + "/api/allow", {"id": me["id"], "allow": False})[0] == 200
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
 assert call(L + "/api/allow", {"id": 9999, "allow": True})[0] == 404

@@ -41,9 +41,11 @@ KEY = rnd.token_bytes(32)      # new on every start, so old QR codes and session
 WINDOW_S = 30                  # one QR code per window; accepted for this window and the previous one
 SESSION_S = 2 * 60             # default; a phone must rescan after this
 # Lid motion, same defaults and limits as main.cpp (LID_* / *_MS and motionOk); order matters for the payload.
-MOTION = {"open": 172, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200}  # tuned on the real box; same as main.cpp
-MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180),
-                 "sweep_ms": (50, 3000), "return_ms": (50, 3000), "settle_ms": (0, 1000)}
+# sweep_ms = open sweep, close_ms = close sweep; stay_open: 1 = the horn stays at `open` instead of returning to rest.
+MOTION = {"open": 172, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200,
+          "close_ms": 500, "stay_open": 0}  # tuned on the real box; same as main.cpp
+MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180), "sweep_ms": (50, 3000),
+                 "return_ms": (50, 3000), "settle_ms": (0, 1000), "close_ms": (50, 3000), "stay_open": (0, 1)}
 LIDS_OPEN_S = 10               # lids close by themselves after this, then the next phone can go
 
 lock = threading.Lock()

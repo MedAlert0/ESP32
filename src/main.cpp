@@ -10,8 +10,9 @@
 //   sub command/dose         {"eventId":101,"scheduledAt":"...Z","deadlineAt":"...Z",
 //                             "actions":[{"compartment":3,"quantity":2}]}   compartment 1-6 = A-F
 //   sub command/dose/cancel  {"eventId":101,"reason":"missed"}   ends that dose if it is running
-//   sub command/lids         {"action":"open"|"close","compartments":[1,3,5]}  (QoS 0: no stale
-//                            moves after a reconnect). Ignored during a dose or in manual mode.
+//   sub command/lids         {"action":"open"|"close","compartments":[1,3,5],"sentAt":"...Z"}  Ignored during
+//                            a dose, in manual mode, and when sentAt is over LIDS_MAX_AGE_S old or the clock
+//                            is unknown: the broker still delivers lid commands queued while we were offline.
 //   pub event/status         {"eventId":101,"status":"started"}   patient pressed Taken to stop the alarm
 //                            {"eventId":101,"status":"taken"} or {"eventId":101,"status":"missed","reason":...}
 //                            reason: "timeout"   = safe window ran out while the box waited,
@@ -24,7 +25,8 @@
 //                            {"active":false}  Failed button held 3 s: motors back on.
 //                            Sent again on every connect, so the broker always holds the current value.
 //   sub dev/taken            any payload = a Taken press (test only)
-//   sub dev/motion           "open rest close sweepMs returnMs settleMs", e.g. "172 65 31 500 500 200"
+//   sub dev/motion           "open rest close sweepMs returnMs settleMs [closeMs [stayOpen 0|1]]",
+//                            e.g. "172 65 31 500 500 200 500 1"; sweepMs = open sweep, closeMs defaults to sweepMs
 //                            (test only, back to the LID_* / *_MS defaults on restart)
 //   The retained `schedule` topic is not subscribed: the box has no use for it yet.
 //
@@ -36,7 +38,8 @@
 //   ERR reasons: bad_command, unknown_command, too_long, bad_compartment,
 //                bad_quantity, not_wired, busy
 //
-// Wi-Fi and broker login live in include/secrets.h (git-ignored, copy secrets.example.h).
+// Broker login lives in include/secrets.h (git-ignored, copy secrets.example.h).
+// Wi-Fi comes from the app over Bluetooth (see "Wi-Fi setup" below) and is kept in flash.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -48,6 +51,7 @@
 #include <Wire.h>
 #include <esp_sntp.h>
 #include "mqtt_client.h"
+#include <NimBLEDevice.h>
 #include "secrets.h"
 #include "ca_cert.h"
 
@@ -89,6 +93,7 @@ const int RETURN_MS = 500;       // sweep back to rest after opening (a straight
 const int SETTLE_MS = 200;       // push a little longer, then release even if it stalled
 const int MAX_QUANTITY = 10;     // also in kiosk.py, kiosk/index.html, fake_esp32.py
 const uint32_t FIX_HOLD_MS = 3000;  // hold Failed this long (in manual mode) to turn the motors back on
+const long LIDS_MAX_AGE_S = 30;     // older command/lids = queued while offline; dropped, so no lid opens by itself
 
 // ---------------- Doses ----------------
 struct Action { int compartment, quantity; };
@@ -135,8 +140,10 @@ volatile long cancelReq = 0;        // eventId from command/dose/cancel, handled
 // subscribe (the broker ACL should block dev/ in production), or anyone could mark a dose as taken.
 volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
 // The whole lid motion; dev/motion can change it (same shortcut as above).
-struct Motion { int open, rest, close, sweepMs, returnMs, settleMs; };
-Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS};
+// stayOpen: after opening the horn stays at `open` instead of returning to rest (resets to false on restart).
+// sweepMs = open sweep, closeMs = close sweep (pull and back to rest).
+struct Motion { int open, rest, close, sweepMs, returnMs, settleMs, closeMs; bool stayOpen; };
+Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS, SWEEP_MS, false};
 Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
 volatile bool motionPending = false;
 // command/lids open / close: bit i = compartment i+1. Set by the MQTT task, cleared by loop() after the moves.
@@ -147,6 +154,7 @@ volatile uint8_t lidOpenReq = 0, lidCloseReq = 0;
 bool motionOk(const Motion &m) {
   return 0 <= m.close && m.close <= 180 && m.rest < m.open && m.open <= 180   // servo range; mind the lid's hard stop when tuning
       && 50 <= m.sweepMs && m.sweepMs <= 3000 && 50 <= m.returnMs && m.returnMs <= 3000
+      && 50 <= m.closeMs && m.closeMs <= 3000
       && 0 <= m.settleMs && m.settleMs <= 1000;
 }
 
@@ -189,6 +197,14 @@ void moveLid(int idx, int to, bool limp, int sweepMs) {
   delay(motion.settleMs);
   if (limp) servos[idx].release();
   lidPos[idx] = to;
+}
+
+// Pop a lid open. Normally the horn goes back to rest (the lid stays popped open by itself);
+// with motion.stayOpen it stays at `open`, limp. closeLid() sweeps from wherever it is.
+void openLid(int idx) {
+  if (motion.stayOpen) { moveLid(idx, motion.open, true, motion.sweepMs); return; }
+  moveLid(idx, motion.open, false, motion.sweepMs);
+  moveLid(idx, motion.rest, true, motion.returnMs);   // back quickly
 }
 
 
@@ -377,6 +393,12 @@ void handleLids(const char *data, int len) {
   const char *action = doc["action"] | "";
   bool open = strcmp(action, "open") == 0;
   if (!open && strcmp(action, "close") != 0) { LOG("lids: bad action '%s'", action); return; }
+  // EMQX queues even QoS 0 messages for our persistent session, so a reconnect delivers every lid command
+  // sent while we were away. Unknown clock = can't tell old from new, so refuse rather than risk a move.
+  if (!timeValid()) { LOG("lids: clock unknown, refused"); return; }
+  time_t sent = parseIso(doc["sentAt"].as<const char *>());
+  long age = (long)(time(nullptr) - sent);
+  if (sent == 0 || age > LIDS_MAX_AGE_S || age < -LIDS_MAX_AGE_S) { LOG("lids: stale or no sentAt (age %ld s), refused", age); return; }
   uint8_t mask = parseCompartments(doc["compartments"]);
   if (mask == 0) LOG("lids: bad compartments");
   else if (lidOpenReq || lidCloseReq) LOG("lids: busy, refused");
@@ -429,8 +451,12 @@ void onMqttEvent(void *, esp_event_base_t, int32_t id, void *data) {
         char buf[48] = {};   // payload is not null-terminated
         memcpy(buf, e->data, e->data_len < 47 ? e->data_len : 47);
         Motion m;
-        if (!motionPending && sscanf(buf, "%d %d %d %d %d %d", &m.open, &m.rest, &m.close,
-                                     &m.sweepMs, &m.returnMs, &m.settleMs) == 6 && motionOk(m)) {
+        int stay = 0;   // 7th and 8th numbers are optional, so the old 6-number message still works
+        int n = sscanf(buf, "%d %d %d %d %d %d %d %d", &m.open, &m.rest, &m.close,
+                       &m.sweepMs, &m.returnMs, &m.settleMs, &m.closeMs, &stay);
+        if (n == 6) m.closeMs = m.sweepMs;
+        if (!motionPending && n >= 6 && (stay == 0 || stay == 1) && motionOk(m)) {
+          m.stayOpen = stay == 1;
           newMotion = m;
           motionPending = true;
         } else LOG("motion '%s' refused", buf);
@@ -460,6 +486,118 @@ void startMqtt() {
   mqtt = esp_mqtt_client_init(&cfg);
   esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
   esp_mqtt_client_start(mqtt);            // reconnects by itself from here on
+}
+
+// ---------------- Wi-Fi setup over Bluetooth ----------------
+// Runs instead of normal start-up when no Wi-Fi is saved, or when Taken is held at power-on.
+// The box advertises as "MedAlert-<BOX_ID>" with SETUP_SERVICE. The app writes
+// {"ssid":"...","pass":"..."} to SETUP_WIFI and watches SETUP_STATUS:
+//   idle -> connecting -> ok     (saved; the box restarts into normal mode, which also frees Bluetooth's RAM)
+//                      -> failed (bad JSON, wrong password or network not found; the app may try again)
+// shortcut: the password crosses Bluetooth unencrypted and any phone nearby can connect while setup mode
+// runs; upgrade to a pairing PIN shown on the LCD (or Espressif's provisioning protocol) before real users.
+#define SETUP_SERVICE "4d454400-0001-4c1e-9e5a-6d6564616c72"
+#define SETUP_WIFI    "4d454400-0002-4c1e-9e5a-6d6564616c72"
+#define SETUP_STATUS  "4d454400-0003-4c1e-9e5a-6d6564616c72"
+const uint32_t SETUP_CONNECT_MS = 15000;     // how long one Wi-Fi attempt may take
+const uint32_t SETUP_TIMEOUT_MS = 300000;    // Taken-held setup gives up after 5 min and keeps the old Wi-Fi
+
+NimBLECharacteristic *setupStatus;
+char setupBuf[160];                  // the JSON the app wrote; copied in the Bluetooth task
+volatile bool setupReceived = false; // set by the Bluetooth task, cleared once the attempt is over
+
+class SetupWifiWrite : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &) override {
+    if (setupReceived) return;       // still trying the previous one
+    NimBLEAttValue v = c->getValue();
+    size_t n = v.length() < sizeof(setupBuf) - 1 ? v.length() : sizeof(setupBuf) - 1;
+    memcpy(setupBuf, v.data(), n);
+    setupBuf[n] = '\0';
+    setupReceived = true;
+  }
+};
+
+// Phone connect/disconnect, shown on the LCD so setup can be followed without a serial cable.
+// Set by the Bluetooth task, shown by the setup loop. 1 = connected, 2 = disconnected (reason in bleReason).
+volatile int bleEvent = 0;
+volatile int bleReason = 0;   // NimBLE code: 0x213 = phone hung up, 0x208 = link timed out, 0x23e = connect failed
+
+class SetupServerEvents : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &) override { bleEvent = 1; }
+  void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int reason) override { bleReason = reason; bleEvent = 2; }
+};
+
+void setSetupStatus(const char *s) {
+  setupStatus->setValue(s);
+  setupStatus->notify();
+  LOG("wifi setup: %s", s);
+}
+
+// Never returns: restarts once the new Wi-Fi works (or after the timeout, if old Wi-Fi exists).
+void runWifiSetup(bool haveOldWifi) {
+  setColor(80, 0, 80);   // purple = setup mode
+  showStatus("Wi-Fi setup", "Open the app");
+  NimBLEDevice::init("MedAlert-" BOX_ID);
+  NimBLEServer *server = NimBLEDevice::createServer();
+  server->setCallbacks(new SetupServerEvents());
+  NimBLEService *svc = server->createService(SETUP_SERVICE);
+  svc->createCharacteristic(SETUP_WIFI, NIMBLE_PROPERTY::WRITE)->setCallbacks(new SetupWifiWrite());
+  setupStatus = svc->createCharacteristic(SETUP_STATUS, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  setupStatus->setValue("idle");
+  svc->start();
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(SETUP_SERVICE);
+  adv->enableScanResponse(true);     // 128-bit UUID + name don't fit in one 31-byte packet
+  adv->setName("MedAlert-" BOX_ID);
+  adv->start();                      // the server advertises again by itself after a disconnect
+  LOG("wifi setup: advertising as MedAlert-" BOX_ID);
+
+  // No WiFi.mode() here: Wi-Fi stays off (radio free for Bluetooth) until there is something to try; WiFi.begin() turns it on.
+  uint32_t start = millis();
+  while (true) {
+    if (haveOldWifi && millis() - start > SETUP_TIMEOUT_MS) { LOG("wifi setup: timeout, keeping old wifi"); ESP.restart(); }
+    if (bleEvent) {
+      char l2[17];
+      if (bleEvent == 1) snprintf(l2, sizeof(l2), "Phone connected");
+      else snprintf(l2, sizeof(l2), "BT lost 0x%X", bleReason);
+      LOG("wifi setup: %s", l2);
+      showStatus("Wi-Fi setup", l2);
+      bleEvent = 0;
+    }
+    if (!setupReceived) { delay(50); continue; }
+
+    JsonDocument doc;
+    const char *ssid = nullptr, *pass = nullptr;
+    if (!deserializeJson(doc, setupBuf)) { ssid = doc["ssid"]; pass = doc["pass"] | ""; }
+    // Wi-Fi limits: SSID 1-32 bytes, WPA2 password 8-63 (empty = open network)
+    size_t pl = pass ? strlen(pass) : 0;
+    if (ssid == nullptr || strlen(ssid) < 1 || strlen(ssid) > 32 || (pl > 0 && pl < 8) || pl > 63) {
+      setSetupStatus("failed");
+      setupReceived = false;
+      continue;
+    }
+
+    setSetupStatus("connecting");
+    showStatus("Wi-Fi setup", "Connecting...");
+    WiFi.begin(ssid, pass);
+    uint32_t t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < SETUP_CONNECT_MS) delay(100);
+    if (WiFi.status() == WL_CONNECTED) {
+      prefs.putString("wifiSsid", ssid);
+      prefs.putString("wifiPass", pass);
+      setSetupStatus("ok");
+      setColor(0, 255, 0);
+      showStatus("Wi-Fi saved", "Restarting...");
+      delay(1500);                   // let the "ok" notification reach the phone
+      ESP.restart();
+    }
+    // 1 = network not found, 4 = refused (usually wrong password), 6 = still trying when time ran out
+    LOG("wifi setup: wifi status %d after %lu ms", WiFi.status(), millis() - t);
+    WiFi.disconnect();
+    setSetupStatus("failed");
+    showStatus("Wi-Fi failed", "Try again in app");
+    setupReceived = false;
+  }
 }
 
 // ---------------- Dose flow (loop task) ----------------
@@ -535,15 +673,14 @@ void openCurrentLid() {
   showPrompt();
   beep(150);
   if (manualMode) return;   // the patient opens it by hand
-  moveLid(a.compartment - 1, motion.open, false, motion.sweepMs);
-  moveLid(a.compartment - 1, motion.rest, true, motion.returnMs);   // back quickly; the lid stays popped open
+  openLid(a.compartment - 1);
 }
 
 // Pull the string to shut the lid, then back to rest.
 void closeLid(int idx) {
   if (manualMode) return;   // the patient closes it by hand
-  moveLid(idx, motion.close, false, motion.sweepMs);
-  moveLid(idx, motion.rest, true, motion.sweepMs);
+  moveLid(idx, motion.close, false, motion.closeMs);
+  moveLid(idx, motion.rest, true, motion.closeMs);
 }
 
 // Send every servo to rest, one at a time (current spike). Position is unknown here
@@ -772,8 +909,10 @@ void setup() {
   if (rtcToSystem()) LOG("time from rtc");
   else LOG("rtc missing or not set, waiting for ntp");
 
+  String ssid = prefs.isKey("wifiSsid") ? prefs.getString("wifiSsid") : "";
+  if (ssid.isEmpty() || digitalRead(TAKEN_BUTTON) == LOW) runWifiSetup(!ssid.isEmpty());
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);       // reconnects by itself
+  WiFi.begin(ssid.c_str(), prefs.getString("wifiPass").c_str());   // reconnects by itself
   sntp_set_time_sync_notification_cb(onNtpSync);
   configTime(0, 0, "pool.ntp.org");           // UTC; syncs once Wi-Fi is up
 
@@ -805,8 +944,9 @@ void loop() {
   if (motionPending) {
     motion = newMotion;
     motionPending = false;
-    LOG("motion now open %d rest %d close %d, sweep %d return %d settle %d ms", motion.open, motion.rest,
-        motion.close, motion.sweepMs, motion.returnMs, motion.settleMs);
+    LOG("motion now open %d rest %d close %d, open %d return %d settle %d close %d ms, %s", motion.open, motion.rest,
+        motion.close, motion.sweepMs, motion.returnMs, motion.settleMs, motion.closeMs,
+        motion.stayOpen ? "stays open" : "returns");
   }
   if (lidOpenReq || lidCloseReq) {
     // Not during a dose (it owns its lid) and not in manual mode (motors off).
@@ -814,8 +954,7 @@ void loop() {
     else for (int i = 0; i < NUM_COMPARTMENTS; i++) {   // one servo at a time
       if (lidOpenReq & (1 << i)) {
         LOG("open lid %c", 'A' + i);
-        moveLid(i, motion.open, false, motion.sweepMs);
-        moveLid(i, motion.rest, true, motion.returnMs);
+        openLid(i);
       }
       if (lidCloseReq & (1 << i)) { LOG("close lid %c", 'A' + i); closeLid(i); }
     }

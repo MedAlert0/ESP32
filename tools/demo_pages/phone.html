@@ -33,8 +33,9 @@
   #tune { display: none; background: var(--card); border-radius: 14px; padding: 16px; margin-top: 20px; }
   #tune h2 { margin-top: 0; }
   .slider { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 14px; margin-bottom: 10px; }
-  .slider input { grid-column: 1 / -1; width: 100%; accent-color: var(--brand); }
-  .slider output { font-variant-numeric: tabular-nums; }
+  .slider input { accent-color: var(--brand); }
+  .slider input[type=range] { grid-column: 1 / -1; width: 100%; }
+  .slider input[type=number] { width: 76px; text-align: right; font: inherit; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -77,27 +78,35 @@
 
   // Same limits as the server and the box, which check them again.
   const SLIDERS = [['open', 'Open', 1, 180, 1, '°'], ['rest', 'Rest', 0, 179, 1, '°'], ['close', 'Close pull', 0, 180, 1, '°'],
-                   ['sweep_ms', 'Open + close sweep', 50, 3000, 10, ' ms'], ['return_ms', 'Return after open', 50, 3000, 10, ' ms'],
-                   ['settle_ms', 'Hold before going limp', 0, 1000, 10, ' ms']];
+                   ['sweep_ms', 'Open sweep', 50, 3000, 10, ' ms'], ['close_ms', 'Close sweep', 50, 3000, 10, ' ms'],
+                   ['return_ms', 'Return after open', 50, 3000, 10, ' ms'], ['settle_ms', 'Hold before going limp', 0, 1000, 10, ' ms']];
+  // Each value has a number field (type it) and a slider (drag it); the number field is what gets sent.
   const tune = document.getElementById('tune'), sliderBox = document.getElementById('sliders'), sliders = {};
   for (const [key, label, min, max, step, unit] of SLIDERS) {
-    sliderBox.insertAdjacentHTML('beforeend', `<div class="slider"><label for="m_${key}">${label}</label><output id="o_${key}"></output>
-      <input id="m_${key}" type="range" min="${min}" max="${max}" step="${step}"></div>`);
-    const input = document.getElementById('m_' + key), out = document.getElementById('o_' + key);
-    input.oninput = () => out.textContent = input.value + unit;
-    sliders[key] = input;
+    sliderBox.insertAdjacentHTML('beforeend', `<div class="slider"><label for="n_${key}">${label}</label>
+      <span><input id="n_${key}" type="number" inputmode="numeric" min="${min}" max="${max}" step="${step}">${unit}</span>
+      <input id="m_${key}" type="range" min="${min}" max="${max}" step="${step}" aria-label="${label}"></div>`);
+    const range = document.getElementById('m_' + key), num = document.getElementById('n_' + key);
+    range.oninput = () => num.value = range.value;
+    num.oninput = () => range.value = num.value;
+    sliders[key] = num;
   }
+  sliderBox.insertAdjacentHTML('beforeend', `<div class="slider"><label><input id="m_stay_open" type="checkbox">
+    Lid stays open (horn doesn't return to rest)</label></div>`);
+  const stayOpen = document.getElementById('m_stay_open');
   let shownMotion = '';
   function renderTune(s) {
     tune.style.display = s.tuner ? 'block' : 'none';
     if (!s.tuner || JSON.stringify(s.motion) === shownMotion || sliderBox.contains(document.activeElement)) return;
     for (const k in sliders) { sliders[k].value = s.motion[k]; sliders[k].oninput(); }
+    stayOpen.checked = s.motion.stay_open === 1;
     shownMotion = JSON.stringify(s.motion);
   }
   document.getElementById('savemotion').onclick = async () => {
     const tuneErr = document.getElementById('tuneerr');
     tuneErr.textContent = '';
     const motion = Object.fromEntries(Object.entries(sliders).map(([k, i]) => [k, +i.value]));
+    motion.stay_open = stayOpen.checked ? 1 : 0;
     try {
       const r = await fetch('/api/motion', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                              body: JSON.stringify({ motion }) });
