@@ -86,7 +86,7 @@ const int CH_R = 10, CH_G = 11, CH_B = 12, CH_BUZ = 14;
 // a short turn past rest (LID_CLOSE) pulls the string to close it, then back to rest.
 // Current values were tuned live on the box with the demo's sliders; keep demo_server.py's MOTION the same.
 const int LID_REST = 65;
-const int LID_OPEN = 172;
+const int LID_OPEN = 135;
 const int LID_CLOSE = 31;        // below rest: pulls the string the other way to shut the lid
 const int SWEEP_MS = 500;        // slow sweep, so the lid isn't slammed
 const int RETURN_MS = 500;       // sweep back to rest after opening (a straight jump was too violent)
@@ -140,10 +140,10 @@ volatile long cancelReq = 0;        // eventId from command/dose/cancel, handled
 // subscribe (the broker ACL should block dev/ in production), or anyone could mark a dose as taken.
 volatile bool remoteTaken = false;   // set by the MQTT task, handled in loop()
 // The whole lid motion; dev/motion can change it (same shortcut as above).
-// stayOpen: after opening the horn stays at `open` instead of returning to rest (resets to false on restart).
+// stayOpen: after opening the horn stays at `open` instead of returning to rest (on by default, the locked-in demo setup).
 // sweepMs = open sweep, closeMs = close sweep (pull and back to rest).
 struct Motion { int open, rest, close, sweepMs, returnMs, settleMs, closeMs; bool stayOpen; };
-Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS, SWEEP_MS, false};
+Motion motion = {LID_OPEN, LID_REST, LID_CLOSE, SWEEP_MS, RETURN_MS, SETTLE_MS, SWEEP_MS, true};
 Motion newMotion;                     // written by the MQTT task, copied in loop() so a move never sees half of it
 volatile bool motionPending = false;
 // command/lids open / close: bit i = compartment i+1. Set by the MQTT task, cleared by loop() after the moves.
@@ -676,10 +676,9 @@ void openCurrentLid() {
   openLid(a.compartment - 1);
 }
 
-// Pull the string to shut the lid, then back to rest.
+// Sweep straight back to rest, no close pull (Sliven's locked-in demo setup).
 void closeLid(int idx) {
   if (manualMode) return;   // the patient closes it by hand
-  moveLid(idx, motion.close, false, motion.closeMs);
   moveLid(idx, motion.rest, true, motion.closeMs);
 }
 

@@ -127,11 +127,11 @@ for bad in ({}, {"session_min": "x", "motion": M}, {"session_min": 0.1, "motion"
             {"session_min": 2, "motion": {k: v for k, v in M.items() if k != "settle_ms"}}):
     assert call(L + "/api/settings", bad)[0] == 400, bad
 assert len(ds.client.sent) == sent_before
-assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300}})[0] == 200
+assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 70, "return_ms": 300, "stay_open": 0}})[0] == 200
 assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "70 65 31 500 300 200 500 0")
 assert call(L + "/api/settings", {"session_min": 2, "motion": {**M, "stay_open": 2}})[0] == 400
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "stay_open": 1}})[0] == 200
-assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "172 65 31 500 500 200 500 1")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "135 65 31 500 500 200 500 1")
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "open": 150}})[0] == 200  # no 90 cap any more
 assert call(L + "/api/settings", {"session_min": 5, "motion": {**M, "close": 40}})[0] == 200  # close may sit past rest
 st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
@@ -171,10 +171,27 @@ assert json.loads(b)["tuner"] and "Max-Age=" in h["Set-Cookie"]           # cook
 assert int(h["Set-Cookie"].split("Max-Age=")[1].split(";")[0]) > 60 * 60
 assert call(P + "/api/motion", {"motion": {**good, "rest": 80}}, tc)[0] == 400   # still checked
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 200
-assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "66 65 31 500 500 200 500 0")
+assert ds.client.sent[-1] == ("medalert/pillbox1/dev/motion", "66 65 31 500 500 200 500 1")
 assert call(L + "/api/allow", {"id": me["id"], "allow": False})[0] == 200
 assert call(P + "/api/motion", {"motion": good}, tc)[0] == 403
 assert call(L + "/api/allow", {"id": 9999, "allow": True})[0] == 404
+
+# openings per phone: the limit holds, rescanning doesn't reset it, a tuning phone has none
+assert call(L + "/api/settings", {"session_min": 5, "max_opens": 0, "motion": M})[0] == 400
+assert call(L + "/api/settings", {"session_min": 5, "max_opens": 2, "motion": M})[0] == 200
+_, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}")
+oc = h["Set-Cookie"].split(";")[0]
+for left in (2, 1):
+    assert json.loads(call(P + "/api/status", cookie=oc)[2])["opens_left"] == left
+    assert call(P + "/api/open", {"compartments": [4]}, oc)[0] == 200
+    time.sleep(ds.LIDS_OPEN_S + 0.3)
+assert call(P + "/api/open", {"compartments": [4]}, oc)[0] == 429
+st, h, _ = call(P + f"/?c={ds.code(int(time.time() // ds.WINDOW_S))}", cookie=oc)
+assert st == 303 and "Set-Cookie" not in h                                  # same session, still used up
+assert call(P + "/api/open", {"compartments": [4]}, oc)[0] == 429
+me = next(p for p in json.loads(call(L + "/api/state")[2])["phones"] if p.get("opens") == 2)
+call(L + "/api/allow", {"id": me["id"], "allow": True})
+assert call(P + "/api/open", {"compartments": [4]}, oc)[0] == 200
 
 # the phone port must not serve the presenter API (nor the QR toggle)
 assert call(P + "/api/qr", {})[0] == 404 and call(P + "/api/allow", {"id": 1, "allow": True})[0] == 404

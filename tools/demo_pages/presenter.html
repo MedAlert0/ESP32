@@ -5,33 +5,43 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MedAlert demo – presenter</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  body { margin: 0; font-family: system-ui, "Segoe UI", Roboto, sans-serif; background: #f6f2f3; color: #22181b; }
-  .wrap { display: grid; grid-template-columns: minmax(320px, 1fr) 380px; gap: 24px; padding: 24px; max-width: 1200px; margin: 0 auto; }
-  .card { background: #fff; border-radius: 16px; padding: 24px; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+  /* MobileApp theme colours and font, so the projected page matches the app */
+  body { margin: 0; min-height: 100vh; font-family: Lexend, system-ui, "Segoe UI", Roboto, sans-serif; background: #FFF0DE;
+         color: #3b0016; position: relative; overflow-x: hidden; }
+  body::before, body::after { content: ""; position: absolute; z-index: -1; width: 160vw; aspect-ratio: 1; left: -30vw;
+         border-radius: 50%; background: #ffe5c5; }
+  body::before { bottom: calc(100% - 340px); opacity: .5; }
+  body::after { bottom: calc(100% - 290px); }
+  .wrap { display: grid; grid-template-columns: minmax(320px, 1fr) 400px; gap: 24px; padding: 32px 24px; max-width: 1200px; margin: 0 auto; }
+  .card { background: #ffffffcc; border: 1px solid #E8D6CF; border-radius: 28px; padding: 24px; }
   .qr { text-align: center; }
-  .qr h1 { margin: 0 0 4px; color: #3b0016; font-size: 30px; }
-  .qr p { margin: 0 0 18px; color: #7a6a6f; }
-  #qr { display: inline-block; padding: 14px; background: #fff; }
+  .qr h1 { margin: 0 0 4px; font-size: 34px; font-weight: 700; letter-spacing: -.5px; }
+  .qr p { margin: 0 0 18px; color: #6B3A48; font-size: 17px; }
+  #qr { display: inline-block; padding: 16px; background: #fff; border-radius: 24px; border: 2px solid #3b0016; }
   #qr img, #qr canvas { width: min(60vh, 440px) !important; height: auto !important; }
-  #url { font-size: 13px; color: #7a6a6f; margin-top: 10px; word-break: break-all; }
-  #paused { display: none; font-size: 22px; font-weight: 700; color: #b3261e; margin-top: 12px; }
+  #url { font-size: 13px; color: #6B3A48; margin-top: 12px; word-break: break-all; }
+  #paused { display: none; font-size: 22px; font-weight: 700; color: #c4161c; margin-top: 12px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-  button { padding: 10px 14px; border-radius: 10px; border: 1px solid #6b1030; background: #fff; color: #6b1030;
-           font-size: 14px; font-weight: 600; cursor: pointer; }
-  button.main { background: #1f8a4c; border-color: #1f8a4c; color: #fff; }
+  button { padding: 10px 16px; border-radius: 22px; border: 2px solid #3b0016; background: transparent; color: #3b0016;
+           font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:active { opacity: .7; }
+  button.main { background: #3b0016; color: #fff; }
   .settings label { font-size: 14px; display: flex; align-items: center; gap: 6px; }
-  .settings input { width: 64px; padding: 8px; border-radius: 8px; border: 1px solid #c9b8be; font-size: 14px; }
+  .settings input { width: 64px; padding: 8px; border-radius: 10px; border: 1px solid #E8D6CF; font: inherit; font-size: 14px; color: inherit; }
   .motion { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; font-size: 14px; margin-bottom: 14px; }
-  .motion input[type=range] { width: 100%; accent-color: #6b1030; grid-column: 1 / -1; }
-  .motion input[type=number] { width: 70px; text-align: right; font: inherit; font-variant-numeric: tabular-nums; }
-  .motion h3 { grid-column: 1 / -1; margin: 6px 0 0; font-size: 14px; color: #7a6a6f; }
+  .motion input[type=range] { width: 100%; accent-color: #3b0016; grid-column: 1 / -1; }
+  .motion input[type=number] { width: 70px; text-align: right; font: inherit; font-variant-numeric: tabular-nums;
+           border: 1px solid #E8D6CF; border-radius: 8px; padding: 2px 6px; color: inherit; }
+  .motion input[type=checkbox] { accent-color: #3b0016; }
+  .motion h3 { grid-column: 1 / -1; margin: 8px 0 0; font-size: 15px; font-weight: 600; }
   .facts { font-size: 14px; line-height: 1.7; margin-bottom: 12px; }
   .phones { font-size: 14px; margin-bottom: 12px; }
   .phones div { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; }
-  .phones button { padding: 6px 10px; font-size: 13px; }
-  .phones button.on { background: #6b1030; color: #fff; }
-  pre { background: #22181b; color: #e8dfe2; border-radius: 10px; padding: 12px; height: 340px; overflow: auto;
+  .phones button { padding: 6px 12px; font-size: 13px; }
+  .phones button.on { background: #3b0016; color: #fff; }
+  pre { background: #3b0016; color: #ffe5c5; border-radius: 16px; padding: 12px; height: 340px; overflow: auto;
         font-size: 12px; margin: 0; white-space: pre-wrap; }
   @media (max-width: 800px) { .wrap { grid-template-columns: 1fr; padding: 16px; } }
 </style>
@@ -55,6 +65,7 @@
     </div>
     <div class="row settings">
       <label>Phone session (min) <input id="smin" type="number" min="0.5" max="30" step="0.5"></label>
+      <label>Openings per phone <input id="mopens" type="number" min="1" max="50" step="1"></label>
       <button id="save">Save</button>
     </div>
     <div class="motion" id="motion"></div>
@@ -73,7 +84,7 @@
   document.getElementById('kick').onclick = () => post('/api/kick');
   document.getElementById('tunnel').onclick = () => post('/api/tunnel');
   document.getElementById('qrmode').onclick = () => post('/api/qr');
-  const smin = document.getElementById('smin');
+  const smin = document.getElementById('smin'), mopens = document.getElementById('mopens');
   // [key, label, min, max, step, unit]; a one-item row is a heading. The server and the box check the limits again.
   const SLIDERS = [['Angles'], ['open', 'Open', 1, 180, 1, '°'], ['rest', 'Rest', 0, 179, 1, '°'], ['close', 'Close pull', 0, 180, 1, '°'],
                    ['Speed'], ['sweep_ms', 'Open sweep', 50, 3000, 10, ' ms'], ['close_ms', 'Close sweep', 50, 3000, 10, ' ms'],
@@ -96,7 +107,7 @@
   document.getElementById('save').onclick = async () => {
     const motion = Object.fromEntries(Object.entries(sliders).map(([k, i]) => [k, +i.value]));
     motion.stay_open = stayOpen.checked ? 1 : 0;
-    const r = await fetch('/api/settings', { method: 'POST', body: JSON.stringify({ session_min: +smin.value, motion }) });
+    const r = await fetch('/api/settings', { method: 'POST', body: JSON.stringify({ session_min: +smin.value, max_opens: +mopens.value, motion }) });
     if (!r.ok) alert((await r.json()).error);
     tick();
   };
@@ -109,14 +120,14 @@
 
   async function tick() {
     const s = await (await fetch('/api/state')).json();
-    if (!filled) { smin.value = s.session_min; filled = true; }  // don't overwrite while typing
+    if (!filled) { smin.value = s.session_min; mopens.value = s.max_opens; filled = true; }  // don't overwrite while typing
     // follow changes from allowed phones, but not while someone drags a slider here
     if (JSON.stringify(s.motion) !== shownMotion && !motionBox.contains(document.activeElement)) {
       for (const k in sliders) { sliders[k].value = s.motion[k]; sliders[k].oninput(); }
       stayOpen.checked = s.motion.stay_open === 1;
       shownMotion = JSON.stringify(s.motion);
     }
-    phonesBox.innerHTML = s.phones.length ? '<b>Phones</b>' + s.phones.map(p => `<div><span>${p.name}${p.tuner ? ' · tuning' : ''}</span>
+    phonesBox.innerHTML = s.phones.length ? '<b>Phones</b>' + s.phones.map(p => `<div><span>${p.name}${p.tuner ? ' · tuning' : ` · ${p.opens}/${s.max_opens} opened`}</span>
       <button data-id="${p.id}" data-allow="${p.tuner ? 0 : 1}" class="${p.tuner ? 'on' : ''}">${p.tuner ? 'Stop tuning' : 'Allow tuning'}</button></div>`).join('') : '';
     if (s.url && s.url !== shownUrl) { qr.makeCode(s.url); shownUrl = s.url; }
     qrBox.style.visibility = s.url && s.enabled ? 'visible' : 'hidden';

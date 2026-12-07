@@ -2,7 +2,8 @@
 
 Only people in the room get in: the QR code on the presenter page holds a code that
 changes every 30 s and is accepted for one more window. Scanning gives that phone a
-short session (2 minutes, changeable on the presenter page). The broker login stays on this laptop; phones only talk to this
+short session (2 minutes, changeable on the presenter page) with a few box openings
+(MAX_OPENS, also changeable); scanning again while the session lives doesn't reset them. The broker login stays on this laptop; phones only talk to this
 server, which checks every request and opens one set of lids at a time (command/lids, so the box doesn't beep),
 then closes them again after LIDS_OPEN_S.
 
@@ -42,10 +43,11 @@ WINDOW_S = 30                  # one QR code per window; accepted for this windo
 SESSION_S = 2 * 60             # default; a phone must rescan after this
 # Lid motion, same defaults and limits as main.cpp (LID_* / *_MS and motionOk); order matters for the payload.
 # sweep_ms = open sweep, close_ms = close sweep; stay_open: 1 = the horn stays at `open` instead of returning to rest.
-MOTION = {"open": 172, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200,
-          "close_ms": 500, "stay_open": 0}  # tuned on the real box; same as main.cpp
+MOTION = {"open": 135, "rest": 65, "close": 31, "sweep_ms": 500, "return_ms": 500, "settle_ms": 200,
+          "close_ms": 500, "stay_open": 1}  # tuned on the real box; same as main.cpp
 MOTION_LIMITS = {"open": (1, 180), "rest": (0, 179), "close": (0, 180), "sweep_ms": (50, 3000),
                  "return_ms": (50, 3000), "settle_ms": (0, 1000), "close_ms": (50, 3000), "stay_open": (0, 1)}
+MAX_OPENS = 3                  # default openings per phone session; phones allowed to tune have no limit
 LIDS_OPEN_S = 10               # lids close by themselves after this, then the next phone can go
 
 lock = threading.Lock()
@@ -54,7 +56,7 @@ phones = {}                    # cookie value -> {"id", "name", "tuner"}; the pr
 TUNER_S = 2 * 60 * 60          # a phone allowed to tune keeps its session this long, so the right doesn't vanish
 next_phone = [1]
 state = {"enabled": True, "public_url": None, "expo_url": None, "lids": None, "log": [],
-         "session_s": SESSION_S, "motion": dict(MOTION),
+         "session_s": SESSION_S, "max_opens": MAX_OPENS, "motion": dict(MOTION),
          "qr": "demo"}                          # "expo" = QR opens the MobileApp (web version) in the phone's browser instead
 EXPO_PORT = 8090               # `npm run demo` in the MobileApp repo; not 8081, Expo Go grabs links on that port
 client = None
@@ -204,13 +206,15 @@ class Phone(Handler):
         if u.path == "/":
             c = parse_qs(u.query).get("c", [""])[0]
             if c and code_ok(c):
+                if self.has_session():   # rescanning keeps the session, so it can't reset the open count
+                    return self.reply(303, headers={"Location": "/"})
                 s = rnd.token_urlsafe(18)
                 with lock:
                     n = state["session_s"]
                     sessions[s] = time.time() + n
                     pid, next_phone[0] = next_phone[0], next_phone[0] + 1
                     phones[s] = {"id": pid, "name": f"Phone {pid} · {device(self.headers.get('User-Agent', ''))}",
-                                 "tuner": False}
+                                 "tuner": False, "opens": 0}
                     log(f"{phones[s]['name']} scanned in")
                 cookie = f"s={s}; Max-Age={n}; Path=/; HttpOnly; SameSite=Lax"
                 return self.reply(303, headers={"Location": "/", "Set-Cookie": cookie})
@@ -223,6 +227,7 @@ class Phone(Handler):
                 p = phones.get(s, {})
                 out = {**public_state(), "name": p.get("name"), "tuner": p.get("tuner", False)}
                 if not out["tuner"]:
+                    out["opens_left"] = max(0, state["max_opens"] - p.get("opens", 0))
                     return self.json(200, out)
                 out["motion"] = state["motion"]
                 # the cookie was issued for 2 minutes; keep it alive as long as the server-side session
@@ -253,7 +258,11 @@ class Phone(Handler):
                 return self.json(409, {"error": "The demo is paused"})
             if busy():
                 return self.json(409, {"error": f"Boxes are open, they close within {LIDS_OPEN_S} s"})
-            open_lids(comps, phones.get(s, {}).get("name", "phone"))
+            p = phones.get(s, {})
+            if not p.get("tuner") and p.get("opens", 0) >= state["max_opens"]:
+                return self.json(429, {"error": "You've used all your openings, thanks for trying!"})
+            p["opens"] = p.get("opens", 0) + 1
+            open_lids(comps, p.get("name", "phone"))
             return self.json(200, public_state())
 
 
@@ -271,7 +280,7 @@ class Presenter(Handler):
                 return self.json(200, {**public_state(), "url": url, "public_url": state["public_url"],
                                        "next_code_in": round(WINDOW_S - time.time() % WINDOW_S),
                                        "sessions": len(sessions), "log": state["log"][-40:],
-                                       "session_min": state["session_s"] / 60, "motion": state["motion"],
+                                       "session_min": state["session_s"] / 60, "max_opens": state["max_opens"], "motion": state["motion"],
                                        "phones": [{**p, "left_s": round(sessions[k] - time.time())}
                                                   for k, p in phones.items() if k in sessions],
                                        "qr": state["qr"]})
@@ -287,11 +296,14 @@ class Presenter(Handler):
                     return self.json(400, {"error": "numbers please"})
                 if not 30 <= session_s <= 30 * 60:
                     return self.json(400, {"error": "phone session 0.5-30 min"})
+                max_opens = body.get("max_opens", state["max_opens"])
+                if type(max_opens) is not int or not 1 <= max_opens <= 50:
+                    return self.json(400, {"error": "openings per phone 1-50"})
                 err = set_motion(body.get("motion"), "presenter")
                 if err:
                     return self.json(400, {"error": err})
-                state["session_s"] = session_s
-                log(f"presenter: phone session {session_s}s (new scans)")
+                state["session_s"], state["max_opens"] = session_s, max_opens
+                log(f"presenter: phone session {session_s}s (new scans), {max_opens} openings per phone")
             elif self.path == "/api/allow":
                 k = next((k for k, p in phones.items() if p["id"] == body.get("id")), None)
                 if k is None or k not in sessions:
